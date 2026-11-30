@@ -1,39 +1,51 @@
 """
 Messages that come FROM RMS INTO ERPNext.
 
-Two endpoints, both create a record:
+Two endpoints:
 
-    POST /api/method/byky_app.rms_inbound.vehicle_transfer_request
-    POST /api/method/byky_app.rms_inbound.service_request
+    POST /api/method/byky_app.rms_inbound.vehicle_transfer_request   (create, cancel)
+    POST /api/method/byky_app.rms_inbound.service_request            (create)
 
 Headers:
     Authorization: token <api_key>:<api_secret>   (a user with role "RMS Integration")
     Content-Type: application/json
 
-Body (same envelope as the ERPNext -> RMS messages):
+Body (same envelope as the ERPNext -> RMS messages). event_id is required.
 
-  Vehicle Transfer Request
+  Vehicle Transfer Request, create  (one request, many vehicles)
     {
       "event_id": "uuid",
       "action": "create",
-      "sent_at": "2026-11-26 10:15:00",
+      "sent_at": "2026-11-30 10:15:02",
       "data": {
-        "transfer_id": "VT-0001",          required, unique, created in RMS
-        "vehicle_number": "BIKE-0001",     required (or send "rfid_epc" instead)
-        "source_branch": "CREEK PARK 1",   required, Branch name or branch code
-        "target_branch": "MARINA 2",       required, Branch name or branch code
-        "requested_on": "2026-11-26 10:14:00"
+        "transfer_id": "RMS-VT-00001",     required, unique, becomes the document name
+        "source_branch": "ZP1",            required, Branch name (= branch code)
+        "target_branch": "CP4",            required, Branch name (= branch code)
+        "requested_on": "2026-11-30 10:15:00",
+        "remarks": "Season move",
+        "vehicles": [                      required, at least one
+          {"vehicle_number": "MO447", "rfid_epc": "E28011700000020F1A2B3C4D"},
+          {"vehicle_number": "MO448"}
+        ]
       }
     }
     source_warehouse and target_warehouse are filled from the branches.
 
-  Service Request
+  Vehicle Transfer Request, cancel (only while the request is still Open)
+    {
+      "event_id": "uuid",
+      "action": "cancel",
+      "sent_at": "2026-11-30 10:40:00",
+      "data": {"transfer_id": "RMS-VT-00001", "reason": "Raised by mistake"}
+    }
+
+  Service Request, create  (body unchanged from 26 November)
     {
       "event_id": "uuid",
       "action": "create",
-      "sent_at": "2026-11-26 10:15:00",
+      "sent_at": "2026-11-30 10:15:00",
       "data": {
-        "service_id": "SR-0101",           required, unique, created in RMS
+        "service_id": "RMS-SRV-ZP1-00001", required, unique, becomes the document name
         "vehicle_number": "BIKE-0001",     required (or send "rfid_epc" instead)
         "complaint_type": "Regular",
         "complaint_details": "Brake is loose",
@@ -42,14 +54,14 @@ Body (same envelope as the ERPNext -> RMS messages):
     }
 
 Replies (the JSON body always has "status"):
-    200 {"status": "received", "name": "..."}                 stored
-    200 {"status": "duplicate", "name": "...", "erp_status": "Open"}   already stored
+    200 {"status": "received", "name": "..."}                          stored / cancelled
+    200 {"status": "duplicate", "name": "...", "erp_status": "Open"}   same event_id or id again
     401 / 403                                               wrong key or no permission
     422 {"status": "rejected", "errors": [...]}             data problem: fix it, do not retry
     500 {"status": "error", "errors": [...]}                ERPNext setup problem: tell the ERPNext team
     5xx                                                     retry later
 
-The same transfer_id / service_id sent again is never created twice.
+The same event_id, transfer_id or service_id sent again is never created twice.
 """
 
 import frappe
@@ -59,37 +71,52 @@ from byky_app.rms_sync import RMS_VEHICLE_CATEGORY, is_rental_vehicle
 
 INTEGRATION_ROLES = ("RMS Integration", "System Manager")
 
+EVENT_LOG = "RMS Event Log"
+
 
 # ============================================================
 # WHAT EACH ENDPOINT CREATES
 # ============================================================
 # "fields" maps an RMS key to the ERPNext fieldname. Change a fieldname here
 # if your DocType uses a different one, then run check_inbound_setup().
+#
+# "child_table" (transfer only): the list RMS sends in data.<rms_key> becomes
+# rows of <doctype> in the table field <fieldname>.
 
 INBOUND = {
     "vehicle_transfer_request": {
         "doctype": "Vehicle Transfer Request",
         "id_key": "transfer_id",
+        "actions": ("create", "cancel"),
         "fields": {
             "transfer_id": "transfer_id",
-            "vehicle_number": "vehicle_number",
             "source_branch": "source_branch",
             "target_branch": "target_branch",
             "requested_on": "requested_on",
+            "remarks": "remarks",
         },
-        "required": ["transfer_id", "vehicle_number", "source_branch", "target_branch"],
-        "vehicle_field": "vehicle_number",
+        "required": ["transfer_id", "source_branch", "target_branch"],
+        "child_table": {
+            "rms_key": "vehicles",
+            "fieldname": "vehicles",
+            "doctype": "Vehicle Transfer Request Vehicle",
+        },
         "branch_fields": ["source_branch", "target_branch"],
         "warehouse_from_branch": {
             "source_warehouse": "source_branch",
             "target_warehouse": "target_branch",
         },
         "must_differ": ("source_branch", "target_branch"),
+        # cancel is allowed only in this status; it is then set to cancel_status
+        "cancel_from": "Open",
+        "cancel_status": "Cancelled",
+        "cancel_reason_field": "cancel_reason",
     },
 
     "service_request": {
         "doctype": "Service Request",
         "id_key": "service_id",
+        "actions": ("create",),
         "fields": {
             "service_id": "service_id",
             "vehicle_number": "vehicle_number",
@@ -144,14 +171,40 @@ def _handle(key):
 
     action = (body.get("action") or "create").lower()
 
-    if action != "create":
-        return _reply("rejected", 422, errors=[f"Unsupported action: {action}. Only create is accepted."])
+    if action not in cfg["actions"]:
+        allowed = " or ".join(cfg["actions"])
+        return _reply("rejected", 422, errors=[f"Unsupported action: {action}. Only {allowed} is accepted."])
+
+    event_id = str(body.get("event_id") or "").strip()
+
+    if not event_id:
+        return _reply("rejected", 422, errors=["event_id is required."])
+
+    # ---- the same event_id again (RMS retries) ------------------------------
+    seen = _event_seen(event_id)
+
+    if seen:
+        return _reply("duplicate", name=seen.document_name, erp_status=_status_of(seen))
 
     data = dict(body.get("data") or {})
 
+    if action == "cancel":
+        return _cancel(cfg, body, data, event_id)
+
+    return _create(cfg, body, data, event_id)
+
+
+# ============================================================
+# CREATE
+# ============================================================
+
+def _create(cfg, body, data, event_id):
+    child_cfg = cfg.get("child_table")
+    vehicle_field = cfg.get("vehicle_field")
+
     # ---- required values -------------------------------------------------
-    if not data.get("vehicle_number") and data.get("rfid_epc"):
-        data["vehicle_number"] = _vehicle_from_rfid(data["rfid_epc"])
+    if vehicle_field and not data.get(vehicle_field) and data.get("rfid_epc"):
+        data[vehicle_field] = _vehicle_from_rfid(data["rfid_epc"])
 
     errors = [
         f"data.{k} is required."
@@ -159,17 +212,33 @@ def _handle(key):
         if not str(data.get(k) or "").strip()
     ]
 
+    vehicle_rows = []
+
+    if child_cfg:
+        vehicle_rows, row_errors = _read_vehicles(data.get(child_cfg["rms_key"]), child_cfg["rms_key"])
+        errors += row_errors
+
     if errors:
         return _reply("rejected", 422, errors=errors)
 
     meta = frappe.get_meta(cfg["doctype"])
 
     # ---- the ERPNext side must have every mapped field ------------------
-    missing = sorted({
-        field for field in cfg["fields"].values() if not meta.has_field(field)
-    })
+    missing = {field for field in cfg["fields"].values() if not meta.has_field(field)}
+
+    if child_cfg:
+        if meta.has_field(child_cfg["fieldname"]):
+            child_meta = frappe.get_meta(child_cfg["doctype"])
+            missing |= {
+                f"{f} (in {child_cfg['doctype']})"
+                for f in ("vehicle_number", "rfid_epc")
+                if not child_meta.has_field(f)
+            }
+        else:
+            missing.add(child_cfg["fieldname"])
 
     if missing:
+        missing = sorted(missing)
         frappe.log_error(
             title="RMS inbound mapping",
             message=f"{cfg['doctype']} has no field(s): {', '.join(missing)}",
@@ -229,10 +298,15 @@ def _handle(key):
             else:
                 errors.append(f"Branch {values[branch_field]} has no Warehouse linked.")
 
-    vehicle_field = cfg.get("vehicle_field")
-
     if vehicle_field and values.get(vehicle_field):
         errors += _check_vehicle(values[vehicle_field], meta.get_field(vehicle_field))
+
+    # every vehicle in the list must exist and be a vehicle
+    if child_cfg:
+        row_df = frappe.get_meta(child_cfg["doctype"]).get_field("vehicle_number")
+
+        for row in vehicle_rows:
+            errors += _check_vehicle(row["vehicle_number"], row_df)
 
     # every Link value must exist
     for field, value in values.items():
@@ -247,6 +321,12 @@ def _handle(key):
     if errors:
         return _reply("rejected", 422, errors=sorted(set(errors)))
 
+    if meta.has_field("rms_event_id"):
+        values["rms_event_id"] = event_id
+
+    if child_cfg:
+        values[child_cfg["fieldname"]] = vehicle_rows
+
     # ---- create ---------------------------------------------------------------
     # tells rms_sync.on_insert not to send this record back to RMS
     frappe.flags.rms_inbound = True
@@ -256,18 +336,126 @@ def _handle(key):
         doc.flags.ignore_permissions = True
         doc.insert(ignore_permissions=True)
 
+        # logged in the same transaction: a failed insert leaves no log,
+        # so RMS can send the corrected message again
+        _log_event(event_id, cfg["doctype"], doc.name, body)
+
     except frappe.DuplicateEntryError:
         frappe.db.rollback()
+        seen = _event_seen(event_id)
         existing = _find(cfg, id_field, request_id, meta)
-        return _reply("duplicate", name=existing.name if existing else request_id)
+        name = seen.document_name if seen else (existing.name if existing else request_id)
+        return _reply("duplicate", name=name)
 
     except frappe.ValidationError as e:
         frappe.db.rollback()
         return _reply("rejected", 422, errors=[_clean(e)])
 
-    doc.add_comment("Info", f"Received from RMS (event {body.get('event_id') or '-'}).")
+    doc.add_comment("Info", f"Received from RMS (event {event_id}).")
 
     return _reply("received", name=doc.name)
+
+
+# ============================================================
+# CANCEL (transfer only, and only while it is still Open)
+# ============================================================
+
+def _cancel(cfg, body, data, event_id):
+    request_id = str(data.get(cfg["id_key"]) or "").strip()
+
+    if not request_id:
+        return _reply("rejected", 422, errors=[f"data.{cfg['id_key']} is required."])
+
+    meta = frappe.get_meta(cfg["doctype"])
+    reason_field = cfg.get("cancel_reason_field")
+
+    missing = [f for f in ("status", reason_field) if f and not meta.has_field(f)]
+
+    if missing:
+        frappe.log_error(
+            title="RMS inbound mapping",
+            message=f"{cfg['doctype']} has no field(s): {', '.join(missing)}",
+        )
+        return _reply("error", 500, errors=[
+            f"ERPNext setup problem: {cfg['doctype']} has no field(s) {', '.join(missing)}."
+        ])
+
+    id_field = cfg["fields"][cfg["id_key"]]
+    existing = _find(cfg, id_field, request_id, meta)
+
+    if not existing:
+        return _reply("rejected", 422, errors=[f"{request_id} was not found in ERPNext."])
+
+    current = existing.get("status")
+
+    if current == cfg["cancel_status"]:
+        # cancelled by an earlier message: nothing more to do
+        return _reply("duplicate", name=existing.name, erp_status=current)
+
+    if current != cfg["cancel_from"]:
+        return _reply("rejected", 422, errors=[
+            f"{request_id} is already {current} in ERPNext and can no longer be cancelled."
+        ])
+
+    # do not send this change back to RMS
+    frappe.flags.rms_inbound = True
+
+    try:
+        doc = frappe.get_doc(cfg["doctype"], existing.name)
+        doc.status = cfg["cancel_status"]
+
+        if reason_field:
+            doc.set(reason_field, str(data.get("reason") or "").strip())
+
+        doc.flags.ignore_permissions = True
+        doc.save(ignore_permissions=True)
+
+        _log_event(event_id, cfg["doctype"], doc.name, body)
+
+    except frappe.DuplicateEntryError:
+        frappe.db.rollback()
+        return _reply("duplicate", name=existing.name, erp_status=cfg["cancel_status"])
+
+    except frappe.ValidationError as e:
+        frappe.db.rollback()
+        return _reply("rejected", 422, errors=[_clean(e)])
+
+    doc.add_comment("Info", f"Cancelled from RMS (event {event_id}).")
+
+    return _reply("received", name=doc.name)
+
+
+# ============================================================
+# EVENT LOG (duplicate detection by event_id)
+# ============================================================
+
+def _event_seen(event_id):
+    return frappe.db.get_value(
+        EVENT_LOG, event_id, ["name", "doctype_name", "document_name"], as_dict=True
+    )
+
+
+def _status_of(seen):
+    """Current status of the document an earlier event created, if it has one."""
+    if not (seen.doctype_name and seen.document_name):
+        return None
+
+    if not frappe.get_meta(seen.doctype_name).has_field("status"):
+        return None
+
+    return frappe.db.get_value(seen.doctype_name, seen.document_name, "status")
+
+
+def _log_event(event_id, doctype, name, body):
+    frappe.get_doc({
+        "doctype": EVENT_LOG,
+        "event_id": event_id,
+        "direction": "In",
+        "doctype_name": doctype,
+        "document_name": name,
+        "status": "received",
+        "payload": frappe.as_json(body),
+    }).insert(ignore_permissions=True)
 
 
 # ============================================================
@@ -283,7 +471,7 @@ def _find(cfg, id_field, request_id, meta):
 
 
 def _resolve_branch(value):
-    """RMS sends a Branch name or its branch code."""
+    """RMS sends the Branch name (which is also its code)."""
     if frappe.db.exists("Branch", value):
         return value
 
@@ -295,6 +483,48 @@ def _vehicle_from_rfid(rfid):
         return None
 
     return frappe.db.get_value("Serial No", {"custom_rfid_epc": str(rfid).strip()}, "name")
+
+
+def _read_vehicles(raw, rms_key="vehicles"):
+    """
+    data.vehicles is a list of {"vehicle_number": ..., "rfid_epc": ...}.
+    Returns (rows for the child table, errors).
+    """
+    if not isinstance(raw, list) or not raw:
+        return [], [f"data.{rms_key} must be a list with at least one vehicle."]
+
+    rows, errors, seen = [], [], set()
+
+    for i, item in enumerate(raw, 1):
+        if isinstance(item, str):
+            item = {"vehicle_number": item}
+
+        if not isinstance(item, dict):
+            errors.append(f"data.{rms_key}[{i}] must be an object.")
+            continue
+
+        number = str(item.get("vehicle_number") or "").strip()
+        rfid = str(item.get("rfid_epc") or "").strip()
+
+        if not number and rfid:
+            number = _vehicle_from_rfid(rfid) or ""
+
+            if not number:
+                errors.append(f"data.{rms_key}[{i}]: no vehicle has RFID {rfid}.")
+                continue
+
+        if not number:
+            errors.append(f"data.{rms_key}[{i}].vehicle_number is required.")
+            continue
+
+        if number in seen:
+            errors.append(f"Vehicle {number} is listed more than once.")
+            continue
+
+        seen.add(number)
+        rows.append({"vehicle_number": number, "rfid_epc": rfid or None})
+
+    return rows, errors
 
 
 def _check_vehicle(value, df):
@@ -333,6 +563,11 @@ def check_inbound_setup():
     Lists, for each endpoint, whether every mapped field exists on the DocType,
     and which mandatory fields the RMS message does not fill.
     """
+    if frappe.db.exists("DocType", EVENT_LOG):
+        print(f"OK       {EVENT_LOG} DocType exists")
+    else:
+        print(f"MISSING  {EVENT_LOG} DocType (needed for duplicate event_id detection)")
+
     for key, cfg in INBOUND.items():
         print(f"\n{key}  ->  {cfg['doctype']}")
 
@@ -352,7 +587,49 @@ def check_inbound_setup():
             else:
                 print(f"  MISSING  {rms_key:20} {field}")
 
-        layout = ("Section Break", "Column Break", "Tab Break", "HTML", "Button")
+        id_field = cfg["fields"][cfg["id_key"]]
+
+        if (meta.autoname or "") != f"field:{id_field}":
+            print(f"  NOTE     Naming should be 'field:{id_field}' so the document is named by the RMS id "
+                  f"(now: {meta.autoname or 'not set'})")
+
+        if meta.has_field("rms_event_id"):
+            print("  OK       rms_event_id")
+        else:
+            print("  NOTE     no rms_event_id field (optional, stores the RMS event on the document)")
+
+        child_cfg = cfg.get("child_table")
+
+        if child_cfg:
+            df = meta.get_field(child_cfg["fieldname"])
+
+            if not df:
+                print(f"  MISSING  {child_cfg['rms_key']:20} {child_cfg['fieldname']} (Table)")
+            else:
+                print(f"  OK       {child_cfg['rms_key']:20} {child_cfg['fieldname']} (Table -> {df.options})")
+
+                if df.options != child_cfg["doctype"]:
+                    print(f"  NOTE     expected the table to use {child_cfg['doctype']}")
+
+                if frappe.db.exists("DocType", df.options):
+                    child_meta = frappe.get_meta(df.options)
+
+                    for f in ("vehicle_number", "rfid_epc", "approved"):
+                        state = "OK      " if child_meta.has_field(f) else "MISSING "
+                        print(f"  {state} {df.options}.{f}")
+
+        if "cancel" in cfg["actions"]:
+            status_df = meta.get_field("status")
+            options = (status_df.options or "").split("\n") if status_df else []
+
+            for needed in (cfg["cancel_from"], cfg["cancel_status"]):
+                if needed not in options:
+                    print(f"  NOTE     status options should include '{needed}'")
+
+            if not meta.has_field(cfg["cancel_reason_field"]):
+                print(f"  MISSING  cancel reason field {cfg['cancel_reason_field']}")
+
+        layout = ("Section Break", "Column Break", "Tab Break", "HTML", "Button", "Table")
 
         for df in meta.fields:
             if df.reqd and df.fieldname not in mapped and not df.default and df.fieldtype not in layout:

@@ -230,6 +230,14 @@ doc_events = {
         "on_submit": "byky_app.user_activity_log.on_submit",
         "on_cancel": "byky_app.user_activity_log.on_cancel",
         "on_trash": "byky_app.user_activity_log.on_trash",
+        "before_rename": "byky_app.rms_guard.block_rename",
+    },
+    
+    "Vehicle Transfer Request": {
+        "on_update": "byky_app.rms_outbound.send_transfer_callback",
+    },
+    "Service Request": {
+        "on_update": "byky_app.rms_outbound.send_service_callback",
     },
 
 }
