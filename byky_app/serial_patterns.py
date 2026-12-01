@@ -12,6 +12,11 @@ from frappe.utils import cint, flt
 
 CHILD = "Item Serial Number Pattern"
 
+# Fieldname of the row-level Select field on the 5 row doctypes. Customize Form
+# names a custom field from its label, so a field labelled "Serial Number Pattern"
+# becomes custom_serial_number_pattern. Confirm it on your site before deploying.
+ROW_FIELD = "custom_serial_number_pattern"
+
 # Digits after the prefix, zero padded: 3 -> BG001, 4 -> BG0001.
 # Change this one number if you ever need longer serials.
 SERIAL_WIDTH = 3
@@ -145,7 +150,7 @@ def assign_serial_pattern_numbers(doc, method=None):
         if row.get("serial_no") or row.get("serial_and_batch_bundle"):
             continue  # serials already supplied (typed, scanned, imported)
 
-        pattern = row.get("custom_serial_pattern")
+        pattern = row.get(ROW_FIELD)
         if not pattern:
             if required:
                 frappe.throw(
