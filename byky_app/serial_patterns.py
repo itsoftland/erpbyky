@@ -82,7 +82,16 @@ def _invoice_rows(doc):
 def _reconciliation_rows(doc):
     # Only rows with no current stock (opening / fresh stock). Rows that already
     # have stock keep their real, physically labelled serial numbers.
-    return [r for r in doc.items if not flt(r.get("current_qty"))]
+    # current_qty is not filled yet at before_validate, so read the real balance.
+    from erpnext.stock.utils import get_stock_balance
+
+    rows = []
+    for r in doc.items:
+        if not r.item_code or not r.warehouse:
+            continue
+        if not flt(get_stock_balance(r.item_code, r.warehouse, doc.posting_date, doc.posting_time)):
+            rows.append(r)
+    return rows
 
 
 # doctype -> (row picker, pattern mandatory?  bool or callable(doc))
@@ -107,7 +116,14 @@ def _row_qty(row):
 def assign_serial_pattern_numbers(doc, method=None):
     """validate hook. Acts only while the document is being SUBMITTED, so
     draft saves never consume numbers."""
-    if getattr(doc, "_action", None) != "submit":
+    # Stock Reconciliation is the exception: ERPNext demands the serials while the
+    # draft is being saved/imported, so for it the numbers are assigned at
+    # before_validate on the first save (a row that already has serials is skipped,
+    # so re-saving the draft never takes new numbers).
+    if doc.doctype == "Stock Reconciliation":
+        if doc.docstatus != 0:
+            return
+    elif getattr(doc, "_action", None) != "submit":
         return
 
     config = CONFIG.get(doc.doctype)

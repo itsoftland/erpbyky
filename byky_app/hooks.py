@@ -259,7 +259,7 @@ doc_events = {
     },
      
      "Stock Reconciliation": {
-        "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
+        "before_validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
     },
 
 
