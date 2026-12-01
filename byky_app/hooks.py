@@ -123,6 +123,12 @@ fixtures = [
                 "SE Storage Rows by Quantity",
                 "Vehicle Transfer Request - Create Stock Entry",
                 "Serial No Warehouse Editable",
+                "Stock Entry - Material Transfer Source Racks",
+                "Stock Entry - Serial Number Pattern",
+                "Purchase Receipt - Serial Number Pattern",
+                "Subcontracting Receipt - Serial Number Pattern",
+                "Stock Reconciliation - Serial Number Pattern",
+                "Purchase Invoice - Serial Number Pattern",
             ]]
         ]
     },
@@ -142,6 +148,8 @@ doc_events = {
         ],
         "validate": [
             "byky_app.box_unpacking.validate_box_unpacking",
+            "byky_app.storage_location.validate_transfer_source_racks",
+            "byky_app.serial_patterns.assign_serial_pattern_numbers",
         ],
         "on_submit": [
             "byky_app.storage_location.update_item_storage_locations",
@@ -194,6 +202,7 @@ doc_events = {
             "byky_app.finished_good.add_box_items",
             "byky_app.stock_entry.fill_box_name",
         ],
+        "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
     },
 
     "Purchase Invoice": {
@@ -201,6 +210,7 @@ doc_events = {
         "validate": [
             "byky_app.item_tax.set_row_tax",
             "byky_app.item_tax.fill_box_entries",
+            "byky_app.serial_patterns.assign_serial_pattern_numbers"
         ],
     },
 
@@ -239,6 +249,19 @@ doc_events = {
     "Service Request": {
         "on_update": "byky_app.rms_outbound.send_service_callback",
     },
+    
+     "Item": {
+        "validate": "byky_app.serial_patterns.validate_item_patterns",
+    },
+     
+     "Subcontracting Receipt": {
+        "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
+    },
+     
+     "Stock Reconciliation": {
+        "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
+    },
+
 
 }
 

@@ -361,6 +361,41 @@ def auto_fill_transfer_locations(doc, method=None):
 
             covered.add(target_key)
 
+# ---------------------------------------------------------
+# VALIDATE SOURCE RACKS FOR MATERIAL TRANSFER      
+# ---------------------------------------------------------
+
+def validate_transfer_source_racks(doc, method=None):
+    """
+    Material Transfer: if source-warehouse rack rows were entered, they must
+    total the transfer quantity of that item (so the right amount is deducted).
+    """
+    if doc.purpose != "Material Transfer":
+        return
+
+    needed = {}
+    for it in doc.get("items") or []:
+        if not it.s_warehouse or not it.t_warehouse or it.s_warehouse == it.t_warehouse:
+            continue
+        key = (it.item_code, normalize(it.s_warehouse))
+        needed[key] = needed.get(key, 0) + flt(it.qty) * flt(it.conversion_factor or 1)
+
+    for (item_code, warehouse), total in needed.items():
+        entered = sum(
+            flt(r.quantity)
+            for r in doc.get(LOCATION_TABLE) or []
+            if r.item == item_code and normalize(r.warehouse) == warehouse
+        )
+
+        # nothing entered: auto_fill_transfer_locations builds the rows on Submit
+        if not entered:
+            continue
+
+        if entered != total:
+            frappe.throw(
+                f"Item {item_code}: source rack rows in {warehouse} total "
+                f"{entered}, but the transfer quantity is {total}."
+            )
 
 # ---------------------------------------------------------
 # UPDATE ITEM STORAGE LOCATIONS
