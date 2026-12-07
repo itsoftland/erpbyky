@@ -31,6 +31,7 @@ Body (same envelope as the ERPNext -> RMS messages). event_id is required.
       }
     }
     source_warehouse and target_warehouse are filled from the branches.
+    vehicle_type of each vehicle is filled from the Item of its Serial No.
 
   Vehicle Transfer Request, cancel (only while the request is still Open)
     {
@@ -479,6 +480,11 @@ def _create(cfg, body, data, event_id):
         values["rms_event_id"] = event_id
 
     if child_cfg:
+        # Vehicle Type of each row = the Item of the vehicle's Serial No
+        if frappe.get_meta(child_cfg["doctype"]).has_field("vehicle_type"):
+            for row in vehicle_rows:
+                row["vehicle_type"] = _vehicle_type_of(row["vehicle_number"])
+
         values[child_cfg["fieldname"]] = vehicle_rows
 
     # ---- create ---------------------------------------------------------------
@@ -659,6 +665,11 @@ def _vehicle_from_rfid(rfid):
     return frappe.db.get_value("Serial No", {"custom_rfid_epc": str(rfid).strip()}, "name")
 
 
+def _vehicle_type_of(serial_no):
+    """Vehicle Type = the Item of the vehicle's Serial No."""
+    return frappe.db.get_value("Serial No", serial_no, "item_code")
+
+
 def _read_vehicles(raw, rms_key="vehicles"):
     """
     data.vehicles is a list of {"vehicle_number": ..., "rfid_epc": ...}.
@@ -805,7 +816,7 @@ def check_inbound_setup():
                 if frappe.db.exists("DocType", df.options):
                     child_meta = frappe.get_meta(df.options)
 
-                    for f in ("vehicle_number", "rfid_epc", "approved"):
+                    for f in ("vehicle_number", "rfid_epc", "vehicle_type", "approved"):
                         state = "OK      " if child_meta.has_field(f) else "MISSING "
                         print(f"  {state} {df.options}.{f}")
 

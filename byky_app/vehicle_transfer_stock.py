@@ -16,6 +16,37 @@ REQUEST_LINK_FIELD = "vehicle_transfer_request"
 STATUS_ON_SUBMIT = "Completed"  # when the Stock Entry is submitted
 STATUS_ON_CANCEL = "Approved"   # when the Stock Entry is cancelled
 
+# The vehicles of a request come from RMS in this table
+VEHICLES_TABLE = "vehicles"
+
+
+def _vehicles_of(request):
+    """
+    [(vehicle_number, item_code), ...] for the request.
+
+    - RMS requests: one entry per row of the vehicles table. The vehicle type
+      is taken from the row, or else from the item of the vehicle's Serial No.
+    - Older requests with a single vehicle in the header fields still work.
+    """
+    vehicles = []
+
+    for row in request.get(VEHICLES_TABLE) or []:
+        number = (row.get("vehicle_number") or "").strip()
+
+        if not number:
+            continue
+
+        item_code = row.get("vehicle_type") or frappe.db.get_value(
+            "Serial No", number, "item_code"
+        )
+
+        vehicles.append((number, item_code))
+
+    if not vehicles and request.get("vehicle_number"):
+        vehicles.append((request.vehicle_number, request.get("vehicle_type")))
+
+    return vehicles
+
 
 @frappe.whitelist()
 def make_stock_entry(source_name):
@@ -25,11 +56,12 @@ def make_stock_entry(source_name):
 
         Stock Entry Type       = Vehicle Transfer
         Is Warehouse storage   = ticked
-        items[0].s_warehouse   = request.source_warehouse
-        items[0].t_warehouse   = request.target_warehouse
-        items[0].item_code     = request.vehicle_type
-        items[0].serial_no     = request.vehicle_number
-        items[0].qty           = 1
+        one item row per vehicle:
+            s_warehouse = request.source_warehouse
+            t_warehouse = request.target_warehouse
+            item_code   = the vehicle's type (Item)
+            serial_no   = the vehicle number
+            qty         = 1
 
     Called by the "Create > Stock Entry" button through
     frappe.model.open_mapped_doc.
@@ -40,14 +72,26 @@ def make_stock_entry(source_name):
     required = (
         ("source_warehouse", "Source Warehouse"),
         ("target_warehouse", "Target Warehouse"),
-        ("vehicle_type", "Vehicle Type"),
-        ("vehicle_number", "Vehicle Number"),
     )
 
     missing = [label for field, label in required if not request.get(field)]
 
+    vehicles = _vehicles_of(request)
+
+    if not vehicles:
+        missing.append("Vehicles")
+
     if missing:
         frappe.throw(f"The request has no {', '.join(missing)}.")
+
+    # every vehicle needs a type (Item); say which ones do not
+    no_type = [number for number, item_code in vehicles if not item_code]
+
+    if no_type:
+        frappe.throw(
+            "No Vehicle Type (Item) could be found for: " + ", ".join(no_type)
+            + ". Check that each vehicle exists as a Serial No with an Item."
+        )
 
     purpose = frappe.db.get_value("Stock Entry Type", ENTRY_TYPE, "purpose")
 
@@ -62,13 +106,6 @@ def make_stock_entry(source_name):
             "Stock Entry has no 'Is Warehouse storage' field. Tried: "
             + ", ".join(STORAGE_FLAGS)
             + ". Put the real fieldname in STORAGE_FLAGS (vehicle_transfer_stock.py)."
-        )
-
-    stock_uom = frappe.db.get_value("Item", request.vehicle_type, "stock_uom")
-
-    if not stock_uom:
-        frappe.throw(
-            f"Item '{request.vehicle_type}' has no Stock UOM set in the Item master."
         )
 
     entry = frappe.new_doc("Stock Entry")
@@ -86,23 +123,31 @@ def make_stock_entry(source_name):
         f"({request.source_branch} to {request.target_branch})"
     )
 
-    row = {
-        "item_code": request.vehicle_type,
-        "qty": 1,
-        "uom": stock_uom,
-        "stock_uom": stock_uom,
-        "conversion_factor": 1,
-        "transfer_qty": 1,
-        "s_warehouse": request.source_warehouse,
-        "t_warehouse": request.target_warehouse,
-        "serial_no": request.vehicle_number,
-    }
+    use_fields = frappe.get_meta("Stock Entry Detail").has_field("use_serial_batch_fields")
 
-    # ERPNext v15: serial numbers typed in the row, no bundle needed first
-    if frappe.get_meta("Stock Entry Detail").has_field("use_serial_batch_fields"):
-        row["use_serial_batch_fields"] = 1
+    for number, item_code in vehicles:
+        stock_uom = frappe.db.get_value("Item", item_code, "stock_uom")
 
-    entry.append("items", row)
+        if not stock_uom:
+            frappe.throw(f"Item '{item_code}' (vehicle {number}) has no Stock UOM set in the Item master.")
+
+        row = {
+            "item_code": item_code,
+            "qty": 1,
+            "uom": stock_uom,
+            "stock_uom": stock_uom,
+            "conversion_factor": 1,
+            "transfer_qty": 1,
+            "s_warehouse": request.source_warehouse,
+            "t_warehouse": request.target_warehouse,
+            "serial_no": number,
+        }
+
+        # ERPNext v15: serial numbers typed in the row, no bundle needed first
+        if use_fields:
+            row["use_serial_batch_fields"] = 1
+
+        entry.append("items", row)
 
     return entry
 
