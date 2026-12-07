@@ -1,7 +1,8 @@
 {
  "actions": [],
  "allow_rename": 1,
- "creation": "2026-11-04 09:48:41.610812",
+ "autoname": "field:event_id",
+ "creation": "2026-12-07 13:12:03.741833",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -15,7 +16,9 @@
   "event_id",
   "attempts",
   "next_retry",
-  "payload"
+  "payload",
+  "direction",
+  "http_status"
  ],
  "fields": [
   {
@@ -58,15 +61,15 @@
   {
    "fieldname": "event_id",
    "fieldtype": "Data",
+   "in_list_view": 1,
    "label": "Event ID",
-   "unique": 1,
-   "in_list_view": 1
+   "unique": 1
   },
   {
+   "default": "0",
    "fieldname": "attempts",
    "fieldtype": "Int",
-   "label": "Attempts",
-   "default": "0"
+   "label": "Attempts"
   },
   {
    "fieldname": "next_retry",
@@ -78,15 +81,30 @@
    "fieldname": "payload",
    "fieldtype": "Long Text",
    "label": "Payload"
+  },
+  {
+   "default": "Out",
+   "fieldname": "direction",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Direction",
+   "options": "Out\nIn"
+  },
+  {
+   "fieldname": "http_status",
+   "fieldtype": "Int",
+   "label": "HTTP Status"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-04 09:52:12.844126",
+ "modified": "2026-12-07 14:07:03.081565",
  "modified_by": "Administrator",
  "module": "Byky App",
  "name": "RMS Sync Log",
+ "naming_rule": "By fieldname",
  "owner": "Administrator",
  "permissions": [
   {
