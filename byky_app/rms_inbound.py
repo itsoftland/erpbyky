@@ -145,6 +145,52 @@ def vehicle_transfer_request():
 def service_request():
     return _handle("service_request")
 
+@frappe.whitelist(methods=["POST"])
+def rms_log():
+    frappe.only_for(INTEGRATION_ROLES)
+
+    body = frappe.request.get_json(silent=True)
+
+    if not isinstance(body, dict) or not str(body.get("message") or "").strip():
+        return _reply("rejected", 422, errors=["message is required."])
+
+    event_id = str(body.get("event_id") or "").strip() or None
+
+    # same log message sent again: do not store twice
+    if event_id and frappe.db.exists("RMS Sync Log", {"event_id": event_id, "direction": "In"}):
+        return _reply("duplicate")
+
+    level = str(body.get("level") or "info").lower()
+    related = str(body.get("related_event_id") or "").strip()
+
+    values = {
+        "doctype": "RMS Sync Log",
+        "direction": "In",
+        "ref_doctype": body.get("ref_doctype") or "RMS Log",
+        "ref_name": body.get("ref_name") or related or "(none)",
+        "action": "log",
+        "status": "Failed" if level == "error" else "Success",
+        "event_id": event_id,
+        "attempts": 1,
+        "payload": frappe.as_json(body),
+        "response": str(body.get("details") or ""),
+        "error": f"[{level}] {body.get('source') or 'RMS'}: {body['message']}",
+        "last_attempt": frappe.utils.now_datetime(),
+    }
+
+    meta = frappe.get_meta("RMS Sync Log")
+    values = {k: v for k, v in values.items() if k == "doctype" or meta.has_field(k)}
+
+    doc = frappe.get_doc(values).insert(ignore_permissions=True)
+
+    # if it refers to a message ERPNext sent, leave a note on that outgoing log
+    if related and frappe.db.exists("RMS Sync Log", related):
+        frappe.get_doc("RMS Sync Log", related).add_comment(
+            "Info", f"RMS reported [{level}]: {body['message']}"
+        )
+
+    return _reply("received", name=doc.name)
+
 
 # ============================================================
 # COMMON HANDLER
@@ -159,7 +205,7 @@ def _clean(error):
     return strip_html_tags(str(error)).strip()
 
 
-def _handle(key):
+def _process(key):
     frappe.only_for(INTEGRATION_ROLES)
 
     cfg = INBOUND[key]
@@ -192,6 +238,69 @@ def _handle(key):
         return _cancel(cfg, body, data, event_id)
 
     return _create(cfg, body, data, event_id)
+
+def _handle(key):
+    cfg = INBOUND[key]
+    body = frappe.request.get_json(silent=True)
+
+    # wrong key / no permission: log it, then refuse
+    try:
+        frappe.only_for(INTEGRATION_ROLES)
+    except frappe.PermissionError:
+        frappe.db.rollback()
+        _write_incoming_log(cfg, body, 403, {"status": "rejected",
+                            "errors": ["No permission (wrong user or role)."]})
+        frappe.db.commit()
+        raise
+
+    try:
+        _process(key, cfg, body)
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(title="RMS inbound unexpected error")
+        _reply("error", 500, errors=["Unexpected error. See Error Log in ERPNext."])
+
+    code = frappe.local.response.get("http_status_code", 200)
+    _write_incoming_log(cfg, body, code, dict(frappe.response))
+    frappe.db.commit()
+
+
+def _write_incoming_log(cfg, body, http_code, reply):
+    """One RMS Sync Log row for every message that arrives, whatever the result."""
+    try:
+        body = body if isinstance(body, dict) else {}
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+
+        reply_status = reply.get("status")
+        status = {"received": "Success", "duplicate": "Success",
+                  "rejected": "Rejected", "error": "Failed"}.get(reply_status, "Failed")
+
+        errors = reply.get("errors")
+
+        values = {
+            "doctype": "RMS Sync Log",
+            "direction": "In",
+            "ref_doctype": cfg["doctype"],
+            "ref_name": reply.get("name") or data.get(cfg["id_key"]) or "(none)",
+            "action": (body.get("action") or "create").lower(),
+            "status": status,
+            "event_id": body.get("event_id"),
+            "http_status": http_code,
+            "attempts": 1,
+            "payload": frappe.as_json(body),
+            "response": frappe.as_json(reply),
+            "error": "\n".join(errors) if errors else None,
+            "last_attempt": frappe.utils.now_datetime(),
+        }
+
+        # only set fields that exist, so a missing custom field cannot break the reply
+        meta = frappe.get_meta("RMS Sync Log")
+        values = {k: v for k, v in values.items() if k == "doctype" or meta.has_field(k)}
+
+        frappe.get_doc(values).insert(ignore_permissions=True)
+
+    except Exception:
+        frappe.log_error(title="RMS inbound: could not write sync log")
 
 
 # ============================================================
