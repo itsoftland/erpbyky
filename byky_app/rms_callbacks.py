@@ -134,3 +134,13 @@ def retry_due():
 
     for name in due:
         deliver(name)
+
+
+# ------------------------------------------------------------------
+# TEMPORARY: only so an old hooks.py line
+#     "validate": "byky_app.rms_callbacks.validate"
+# does not break saving a Vehicle Transfer Request.
+# Delete this function once hooks.py no longer lists it.
+# ------------------------------------------------------------------
+def validate(doc, method=None):
+    return

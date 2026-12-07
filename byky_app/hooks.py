@@ -244,11 +244,9 @@ doc_events = {
     },
     
     "Vehicle Transfer Request": {
-        "on_update": {"byky_app.rms_outbound.send_transfer_callback",
-                      "byky_app.rms_callbacks.on_update"},
-         "after_insert": "byky_app.rms_sync.on_insert",
-         "on_trash": "byky_app.rms_sync.on_trash",
-        "validate": "byky_app.rms_callbacks.validate",
+    "on_update": ["byky_app.rms_outbound.send_transfer_callback"],
+    "after_insert": "byky_app.rms_sync.on_insert",
+    "on_trash": "byky_app.rms_sync.on_trash",
     },
     "Service Request": {
         "on_update": "byky_app.rms_outbound.send_service_callback",
