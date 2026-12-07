@@ -55,7 +55,7 @@ SYNC_MAP = {
             "branch_type",
             "state",
             "warehouse",
-            "branch_code",
+            "custom_branch_code",
             "company",
             "location",
         ],
