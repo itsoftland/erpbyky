@@ -475,7 +475,7 @@ def _resolve_branch(value):
     if frappe.db.exists("Branch", value):
         return value
 
-    return frappe.db.get_value("Branch", {"_custom_branch_code": value}, "name")
+    return frappe.db.get_value("Branch", {"custom_branch_code": value}, "name")
 
 
 def _vehicle_from_rfid(rfid):
