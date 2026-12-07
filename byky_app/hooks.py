@@ -244,7 +244,9 @@ doc_events = {
     },
     
     "Vehicle Transfer Request": {
-        "on_update": "byky_app.rms_outbound.send_transfer_callback",
+        "on_update": {"byky_app.rms_outbound.send_transfer_callback",
+                      "byky_app.rms_callbacks.on_update"},
+        "validate": "byky_app.rms_callbacks.validate",
     },
     "Service Request": {
         "on_update": "byky_app.rms_outbound.send_service_callback",
@@ -329,6 +331,8 @@ scheduler_events = {
             # Back-off starts at 5 minutes, so this runs every 5 minutes
             # (it only sends rows that are due).
             "byky_app.rms_sync.retry_failed",
+            # Vehicle Transfer Request callbacks to RMS
+            "byky_app.rms_callbacks.retry_due",
         ],
     },
 }

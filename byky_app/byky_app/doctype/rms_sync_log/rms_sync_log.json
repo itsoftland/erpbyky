@@ -11,7 +11,11 @@
   "status",
   "response",
   "error",
-  "last_attempt"
+  "last_attempt",
+  "event_id",
+  "attempts",
+  "next_retry",
+  "payload"
  ],
  "fields": [
   {
@@ -27,13 +31,14 @@
   {
    "fieldname": "action",
    "fieldtype": "Data",
-   "label": "Action"
+   "label": "Action",
+   "options": "create\nupdate\ndeactivate\ncancel"
   },
   {
    "fieldname": "status",
    "fieldtype": "Select",
    "label": "Status",
-   "options": "Success\nFailed"
+   "options": "Pending\nRetrying\nSuccess\nFailed\nFailed - Auth\nExhausted\nRejected"
   },
   {
    "fieldname": "response",
@@ -49,6 +54,30 @@
    "fieldname": "last_attempt",
    "fieldtype": "Datetime",
    "label": "Last Attempt"
+  },
+  {
+   "fieldname": "event_id",
+   "fieldtype": "Data",
+   "label": "Event ID",
+   "unique": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "label": "Attempts",
+   "default": "0"
+  },
+  {
+   "fieldname": "next_retry",
+   "fieldtype": "Datetime",
+   "label": "Next Retry",
+   "search_index": 1
+  },
+  {
+   "fieldname": "payload",
+   "fieldtype": "Long Text",
+   "label": "Payload"
   }
  ],
  "grid_page_length": 50,
