@@ -74,8 +74,12 @@ Replies (the JSON body always has "status"):
     5xx                                                     retry later
 
 The same event_id, transfer_id or service_id sent again is never created twice.
-Every message that arrives is also written to RMS Sync Log with direction = In.
-A message sent again with the same event_id updates its log row (attempts + 1).
+
+Every message that arrives is written to RMS Sync Log (direction = In), named by
+its event_id. That row is also what marks an event as processed:
+  - status Success  -> a repeat of the event_id returns "duplicate"
+  - Failed/Rejected -> RMS may send the same event_id again; it is processed again
+    and the same row is updated (attempts + 1).
 """
 
 import uuid
@@ -87,7 +91,6 @@ from byky_app.rms_sync import RMS_VEHICLE_CATEGORY, is_rental_vehicle
 
 INTEGRATION_ROLES = ("RMS Integration", "System Manager")
 
-EVENT_LOG = "RMS Event Log"
 SYNC_LOG = "RMS Sync Log"
 
 
@@ -487,8 +490,6 @@ def _create(cfg, body, data, event_id):
         doc.flags.ignore_permissions = True
         doc.insert(ignore_permissions=True)
 
-        # logged in the same transaction: a failed insert leaves no log,
-        # so RMS can send the corrected message again
         _log_event(event_id, cfg["doctype"], doc.name, body)
 
     except frappe.DuplicateEntryError:
@@ -577,18 +578,46 @@ def _cancel(cfg, body, data, event_id):
 
 
 # ============================================================
-# EVENT LOG (duplicate detection by event_id)
+# DUPLICATE DETECTION (by event_id, using RMS Sync Log)
 # ============================================================
 
 def _event_seen(event_id):
-    return frappe.db.get_value(
-        EVENT_LOG, event_id, ["name", "doctype_name", "document_name"], as_dict=True
+    """
+    An event_id that was already processed successfully (an RMS retry).
+    Failed and Rejected events are NOT "seen": RMS may send them again.
+    """
+    if not frappe.db.exists(SYNC_LOG, event_id):
+        return None
+
+    meta = frappe.get_meta(SYNC_LOG)
+
+    fields = ["name", "status", "ref_doctype", "ref_name"]
+
+    if meta.has_field("direction"):
+        fields.append("direction")
+
+    row = frappe.db.get_value(SYNC_LOG, event_id, fields, as_dict=True)
+
+    # an outgoing row (ERPNext -> RMS) is not an incoming event
+    if row.get("direction") not in (None, "", "In"):
+        return None
+
+    if row.status != "Success":
+        return None
+
+    return frappe._dict(
+        name=row.name,
+        doctype_name=row.ref_doctype,
+        document_name=row.ref_name,
     )
 
 
 def _status_of(seen):
     """Current status of the document an earlier event created, if it has one."""
     if not (seen.doctype_name and seen.document_name):
+        return None
+
+    if not frappe.db.exists("DocType", seen.doctype_name):
         return None
 
     if not frappe.get_meta(seen.doctype_name).has_field("status"):
@@ -598,15 +627,9 @@ def _status_of(seen):
 
 
 def _log_event(event_id, doctype, name, body):
-    frappe.get_doc({
-        "doctype": EVENT_LOG,
-        "event_id": event_id,
-        "direction": "In",
-        "doctype_name": doctype,
-        "document_name": name,
-        "status": "received",
-        "payload": frappe.as_json(body),
-    }).insert(ignore_permissions=True)
+    # Nothing to do here: the RMS Sync Log row written at the end of the request
+    # is what marks this event_id as processed.
+    return
 
 
 # ============================================================
@@ -714,11 +737,6 @@ def check_inbound_setup():
     Lists, for each endpoint, whether every mapped field exists on the DocType,
     and which mandatory fields the RMS message does not fill.
     """
-    if frappe.db.exists("DocType", EVENT_LOG):
-        print(f"OK       {EVENT_LOG} DocType exists")
-    else:
-        print(f"MISSING  {EVENT_LOG} DocType (needed for duplicate event_id detection)")
-
     if frappe.db.exists("DocType", SYNC_LOG):
         sync_meta = frappe.get_meta(SYNC_LOG)
 
