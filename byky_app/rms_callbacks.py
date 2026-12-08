@@ -19,16 +19,19 @@ STUCK_AFTER_MINUTES = 5             # a Pending row never attempted after this l
 # RMS answers HTTP 200 even for a callback it cannot use; only these replies mean "accepted"
 REPLY_OK = ("received", "duplicate")
 
-# Vehicle Transfer Request status -> action sent to RMS
+# Vehicle Transfer Request status -> action sent to RMS.
+# The RMS endpoint (spec section 4) only accepts "approved" or "rejected":
+#   Completed in ERPNext -> approved (the transfer was done, RMS user then confirms)
+#   Cancelled in ERPNext -> rejected
 # "Canceled" (one l) is the spelling shown in the ERPNext list, "Cancelled" is kept as well.
 STATUS_ACTIONS = {
-    "Completed": "completed",
-    "Cancelled": "cancelled",
-    "Canceled": "cancelled",
+    "Completed": "approved",
+    "Cancelled": "rejected",
+    "Canceled": "rejected",
 }
 
 # every action this module sends (used by the retry job)
-CALLBACK_ACTIONS = ["approved", "rejected", "completed", "cancelled"]
+CALLBACK_ACTIONS = ["approved", "rejected"]
 
 
 def queue_callback(payload, ref_doctype, ref_name):
@@ -192,8 +195,35 @@ def retry_due():
         deliver(name)
 
 
+def _build_payload(doc, action):
+    """Callback body exactly as in RMS spec section 4 (event_id, sent_at, company are added later)."""
+    data = {}
+
+    if action == "approved":
+        # approved vehicle numbers as strings; a vehicle not listed is treated as not approved
+        data["vehicles"] = [
+            row.get("vehicle_number")
+            for row in (doc.get("vehicles") or [])
+            if row.get("approved") and row.get("vehicle_number")
+        ]
+        remarks = doc.get("remarks")
+    else:
+        remarks = doc.get("cancel_reason") or doc.get("remarks")
+
+    if remarks:
+        data["remarks"] = remarks
+
+    return {
+        "doctype": "Vehicle Transfer Request",
+        "name": doc.get("transfer_id") or doc.name,
+        "action": action,
+        "modified": str(doc.modified),
+        "data": data,
+    }
+
+
 def on_status_change(doc, method=None):
-    """Vehicle Transfer Request on_update: tell RMS when it is Completed or Cancelled."""
+    """Vehicle Transfer Request on_update: tell RMS when it is Completed (approved) or Cancelled (rejected)."""
     # a change that came FROM RMS (inbound cancel) must not be echoed back
     if frappe.flags.get("rms_inbound"):
         return
@@ -217,41 +247,27 @@ def on_status_change(doc, method=None):
     }):
         return
 
-    vehicles = []
+    queue_callback(_build_payload(doc, action), doc.doctype, doc.name)
 
-    for row in doc.get("vehicles") or []:
-        vehicles.append({
-            "vehicle_number": row.get("vehicle_number"),
-            "rfid_epc": row.get("rfid_epc"),
-            "approved": row.get("approved"),
-        })
 
-    data = {
-        "transfer_id": doc.get("transfer_id") or doc.name,
-        "status": doc.status,
-        "source_branch": doc.get("source_branch"),
-        "target_branch": doc.get("target_branch"),
-        "vehicles": vehicles,
-    }
+def resend(name):
+    """
+    Manual send for a request that is already Completed or Cancelled
+    (for example one completed before this code existed). Run in bench console:
 
-    if action == "completed":
-        data["completed_on"] = frappe.utils.now()
-    else:
-        data["cancelled_on"] = frappe.utils.now()
-        data["reason"] = doc.get("cancel_reason") or ""
+        from byky_app.rms_callbacks import resend
+        resend("RMS-VT-00013")
 
-    # same top-level fields as send_transfer_callback in rms_outbound.py
-    queue_callback(
-        {
-            "doctype": doc.doctype,
-            "name": doc.name,
-            "action": action,
-            "modified": str(doc.modified),
-            "data": data,
-        },
-        doc.doctype,
-        doc.name,
-    )
+    Run it once per request: it skips the duplicate check on purpose.
+    """
+    doc = frappe.get_doc("Vehicle Transfer Request", name)
+    action = STATUS_ACTIONS.get(doc.status)
+
+    if not action:
+        frappe.throw(f"{name} is {doc.status}; only Completed or Cancelled can be sent.")
+
+    queue_callback(_build_payload(doc, action), doc.doctype, doc.name)
+    frappe.db.commit()
 
 
 # ------------------------------------------------------------------
