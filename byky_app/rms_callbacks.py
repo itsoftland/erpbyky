@@ -14,11 +14,14 @@ ENDPOINT = "/api/v1/integrations/erpnext/vehicle-transfer-request"
 
 MAX_ATTEMPTS = 5
 BACKOFF_MINUTES = (1, 5, 15, 60)    # wait before attempt 2, 3, 4, 5
+STUCK_AFTER_MINUTES = 5             # a Pending row never attempted after this long is resent
 
 # Vehicle Transfer Request status -> action sent to RMS
+# "Canceled" (one l) is the spelling shown in the ERPNext list, "Cancelled" is kept as well.
 STATUS_ACTIONS = {
     "Completed": "completed",
     "Cancelled": "cancelled",
+    "Canceled": "cancelled",
 }
 
 # every action this module sends (used by the retry job)
@@ -49,12 +52,13 @@ def queue_callback(payload, ref_doctype, ref_name):
     meta = frappe.get_meta(SYNC_LOG)
     values = {k: v for k, v in values.items() if k == "doctype" or meta.has_field(k)}
 
-    frappe.get_doc(values).insert(ignore_permissions=True)
+    log = frappe.get_doc(values).insert(ignore_permissions=True)
 
-    # sent after the save is committed, so a slow or failing RMS never blocks it
+    # sent after the save is committed, so a slow or failing RMS never blocks it.
+    # log.name is used (not event_id) so it works whatever the autoname of RMS Sync Log is.
     frappe.enqueue(
         "byky_app.rms_callbacks.deliver",
-        log_name=event_id,
+        log_name=log.name,
         queue="short",
         enqueue_after_commit=True,
     )
@@ -62,6 +66,13 @@ def queue_callback(payload, ref_doctype, ref_name):
 
 def deliver(log_name):
     """Send one logged callback to RMS and record the result."""
+    if not frappe.db.exists(SYNC_LOG, log_name):
+        frappe.log_error(
+            title="RMS callback log not found",
+            message=f"{SYNC_LOG} '{log_name}' does not exist, nothing was sent.",
+        )
+        return
+
     log = frappe.get_doc(SYNC_LOG, log_name)
 
     if log.status == "Success":
@@ -134,21 +145,35 @@ def deliver(log_name):
 
 
 def retry_due():
-    """Scheduler: resend callbacks whose Next Retry time has come."""
+    """Scheduler: resend callbacks that are due, or stuck Pending and never attempted."""
+    base_filters = {
+        "direction": "Out",
+        "ref_doctype": "Vehicle Transfer Request",
+        "action": ["in", CALLBACK_ACTIONS],
+        "status": "Pending",
+    }
+
+    # 1. retries whose Next Retry time has come
     due = frappe.get_all(
         SYNC_LOG,
+        filters={**base_filters, "next_retry": ["<=", now_datetime()]},
+        pluck="name",
+        limit=50,
+    )
+
+    # 2. first sends that never ran (worker down, job lost): no attempt, no next_retry
+    stuck = frappe.get_all(
+        SYNC_LOG,
         filters={
-            "direction": "Out",
-            "ref_doctype": "Vehicle Transfer Request",
-            "action": ["in", CALLBACK_ACTIONS],
-            "status": "Pending",
-            "next_retry": ["<=", now_datetime()],
+            **base_filters,
+            "attempts": 0,
+            "creation": ["<=", add_to_date(now_datetime(), minutes=-STUCK_AFTER_MINUTES)],
         },
         pluck="name",
         limit=50,
     )
 
-    for name in due:
+    for name in set(due) | set(stuck):
         deliver(name)
 
 
