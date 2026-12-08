@@ -706,15 +706,25 @@ def send(log_name):
     if not cfg:
         return _fail(log, f"No RMS sync configuration for {log.ref_doctype}")
 
-    base_url = (settings.base_url or "").rstrip("/")
+    base_url = (settings.base_url or "").strip().rstrip("/")
 
     if not base_url:
         log.db_set("error", "RMS Base URL is missing.")
         return log.status
 
-    if not base_url.startswith("https://") and not frappe.conf.developer_mode:
-        log.db_set("error", "RMS Base URL must use HTTPS.")
+    base_lower = base_url.lower()
+
+    # both http:// and https:// are accepted
+    if not base_lower.startswith(("https://", "http://")):
+        log.db_set("error", "RMS Base URL must start with https:// (or http:// for testing).")
         return log.status
+
+    if base_lower.startswith("http://") and not frappe.conf.developer_mode:
+        # allowed for now, but the credentials travel unencrypted: use HTTPS before go-live
+        frappe.log_error(
+            title="RMS sync uses plain HTTP",
+            message="RMS Base URL is http://. Switch to https:// before go-live.",
+        )
 
     # ---- build the body (stored payload, or rebuilt from the document) ----
     if log.payload:
@@ -780,7 +790,6 @@ def send(log_name):
     frappe.db.commit()
 
     return status
-
 
 # ============================================================
 # MANUFACTURE STOCK ENTRY SUBMIT HOOK
