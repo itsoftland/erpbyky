@@ -15,6 +15,15 @@ ENDPOINT = "/api/v1/integrations/erpnext/vehicle-transfer-request"
 MAX_ATTEMPTS = 5
 BACKOFF_MINUTES = (1, 5, 15, 60)    # wait before attempt 2, 3, 4, 5
 
+# Vehicle Transfer Request status -> action sent to RMS
+STATUS_ACTIONS = {
+    "Completed": "completed",
+    "Cancelled": "cancelled",
+}
+
+# every action this module sends (used by the retry job)
+CALLBACK_ACTIONS = ["approved", "rejected", "completed", "cancelled"]
+
 
 def queue_callback(payload, ref_doctype, ref_name):
     """Complete the envelope, log it as Pending, and send it after the save is committed."""
@@ -65,8 +74,15 @@ def deliver(log_name):
     ok, code, response, error = False, None, None, None
 
     try:
-        if not base.lower().startswith("http://"):
-            raise ValueError("RMS Base URL must use HTTPS.")
+        if not base.lower().startswith(("https://", "http://")):
+            raise ValueError("RMS Base URL must start with https:// (or http:// for testing).")
+
+        if base.lower().startswith("http://"):
+            # the bearer token travels unencrypted: use HTTPS before go-live
+            frappe.log_error(
+                title="RMS callback uses plain HTTP",
+                message="RMS Base URL is http://. Switch to https:// before go-live.",
+            )
 
         if not token:
             raise ValueError("RMS token is not set in RMS Settings.")
@@ -124,7 +140,7 @@ def retry_due():
         filters={
             "direction": "Out",
             "ref_doctype": "Vehicle Transfer Request",
-            "action": ["in", ["approved", "rejected"]],
+            "action": ["in", CALLBACK_ACTIONS],
             "status": "Pending",
             "next_retry": ["<=", now_datetime()],
         },
@@ -134,6 +150,61 @@ def retry_due():
 
     for name in due:
         deliver(name)
+
+
+def on_status_change(doc, method=None):
+    """Vehicle Transfer Request on_update: tell RMS when it is Completed or Cancelled."""
+    # a change that came FROM RMS (inbound cancel) must not be echoed back
+    if frappe.flags.get("rms_inbound"):
+        return
+
+    action = STATUS_ACTIONS.get(doc.status)
+
+    if not action:
+        return
+
+    # only on the save where the status actually changed
+    if not doc.has_value_changed("status"):
+        return
+
+    # never send the same final status twice for one request
+    if frappe.db.exists(SYNC_LOG, {
+        "direction": "Out",
+        "ref_doctype": doc.doctype,
+        "ref_name": doc.name,
+        "action": action,
+        "status": ["in", ["Pending", "Success"]],
+    }):
+        return
+
+    vehicles = []
+
+    for row in doc.get("vehicles") or []:
+        vehicles.append({
+            "vehicle_number": row.get("vehicle_number"),
+            "rfid_epc": row.get("rfid_epc"),
+            "approved": row.get("approved"),
+        })
+
+    data = {
+        "transfer_id": doc.get("transfer_id") or doc.name,
+        "status": doc.status,
+        "source_branch": doc.get("source_branch"),
+        "target_branch": doc.get("target_branch"),
+        "vehicles": vehicles,
+    }
+
+    if action == "completed":
+        data["completed_on"] = frappe.utils.now()
+    else:
+        data["cancelled_on"] = frappe.utils.now()
+        data["reason"] = doc.get("cancel_reason") or ""
+
+    queue_callback(
+        {"action": action, "data": data},
+        doc.doctype,
+        doc.name,
+    )
 
 
 # ------------------------------------------------------------------
