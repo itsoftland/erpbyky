@@ -67,7 +67,7 @@ Body (same envelope as the ERPNext -> RMS messages). event_id is required.
     }
 
 Replies (the JSON body always has "status"):
-    200 {"status": "received", "name": "..."}                          stored / cancelled
+    200 {"status": "received", "name": "..."}                          stored / Cancelled
     200 {"status": "duplicate", "name": "...", "erp_status": "Open"}   same event_id or id again
     401 / 403                                               wrong key or no permission
     422 {"status": "rejected", "errors": [...]}             data problem: fix it, do not retry
@@ -547,12 +547,12 @@ def _cancel(cfg, body, data, event_id):
     current = existing.get("status")
 
     if current == cfg["cancel_status"]:
-        # cancelled by an earlier message: nothing more to do
+        # Cancelled by an earlier message: nothing more to do
         return _reply("duplicate", name=existing.name, erp_status=current)
 
     if current != cfg["cancel_from"]:
         return _reply("rejected", 422, errors=[
-            f"{request_id} is already {current} in ERPNext and can no longer be cancelled."
+            f"{request_id} is already {current} in ERPNext and can no longer be Cancelled."
         ])
 
     # do not send this change back to RMS
