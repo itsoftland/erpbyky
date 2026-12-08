@@ -16,6 +16,9 @@ MAX_ATTEMPTS = 5
 BACKOFF_MINUTES = (1, 5, 15, 60)    # wait before attempt 2, 3, 4, 5
 STUCK_AFTER_MINUTES = 5             # a Pending row never attempted after this long is resent
 
+# RMS answers HTTP 200 even for a callback it cannot use; only these replies mean "accepted"
+REPLY_OK = ("received", "duplicate")
+
 # Vehicle Transfer Request status -> action sent to RMS
 # "Canceled" (one l) is the spelling shown in the ERPNext list, "Cancelled" is kept as well.
 STATUS_ACTIONS = {
@@ -82,7 +85,7 @@ def deliver(log_name):
     base = str(settings.get(BASE_URL_FIELD) or "").strip().rstrip("/")
     token = settings.get_password(TOKEN_FIELD, raise_exception=False)
 
-    ok, code, response, error = False, None, None, None
+    ok, refused, code, response, error = False, False, None, None, None
 
     try:
         if not base.lower().startswith(("https://", "http://")):
@@ -114,6 +117,18 @@ def deliver(log_name):
 
         if not ok:
             error = f"RMS answered HTTP {code}"
+        else:
+            # RMS returns 200 even for a callback it cannot use, so read the reply
+            try:
+                body = result.json()
+                reply = body.get("status") if isinstance(body, dict) else None
+            except ValueError:
+                reply = None
+
+            if reply not in REPLY_OK:
+                ok = False
+                refused = True
+                error = f"RMS did not accept the callback: {response[:500]}"
 
     except Exception as e:
         error = str(e)
@@ -127,7 +142,7 @@ def deliver(log_name):
         log.status = "Success"
         log.next_retry = None
 
-    elif (code and 400 <= code < 500) or log.attempts >= MAX_ATTEMPTS:
+    elif refused or (code and 400 <= code < 500) or log.attempts >= MAX_ATTEMPTS:
         # RMS refused the data, or too many tries: stop
         log.status = "Failed"
         log.next_retry = None
@@ -225,8 +240,15 @@ def on_status_change(doc, method=None):
         data["cancelled_on"] = frappe.utils.now()
         data["reason"] = doc.get("cancel_reason") or ""
 
+    # same top-level fields as send_transfer_callback in rms_outbound.py
     queue_callback(
-        {"action": action, "data": data},
+        {
+            "doctype": doc.doctype,
+            "name": doc.name,
+            "action": action,
+            "modified": str(doc.modified),
+            "data": data,
+        },
         doc.doctype,
         doc.name,
     )

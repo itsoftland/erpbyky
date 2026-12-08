@@ -677,7 +677,6 @@ def _fail(log, error, retry=False, status="Failed", response=None):
 
     return status
 
-
 def send(log_name):
     """
     Send one RMS Sync Log entry to RMS and record the outcome.
