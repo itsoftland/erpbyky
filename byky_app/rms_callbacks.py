@@ -65,7 +65,7 @@ def deliver(log_name):
     ok, code, response, error = False, None, None, None
 
     try:
-        if not base.lower().startswith("https://"):
+        if not base.lower().startswith("http://"):
             raise ValueError("RMS Base URL must use HTTPS.")
 
         if not token:
