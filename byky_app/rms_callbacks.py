@@ -1,27 +1,47 @@
-"""Sends Vehicle Transfer Request callbacks to RMS, logged in RMS Sync Log, with retry."""
+"""Sends callbacks to RMS, logged in RMS Sync Log, with retry.
+
+  Vehicle Transfer Request -> approved / rejected   (RMS change request, item 4)
+  Service Request          -> serviced / closed     (RMS change request, item 5)
+"""
 
 import uuid
 
 import frappe
 import requests
-from frappe.utils import add_to_date, now_datetime
+from frappe.utils import add_to_date, get_datetime, now_datetime
 
 SYNC_LOG = "RMS Sync Log"
 SETTINGS = "RMS Settings"
 BASE_URL_FIELD = "rms_base_url"     # confirmed from rms_outbound.py
 TOKEN_FIELD = "rms_token"           # confirmed from rms_outbound.py
-ENDPOINT = "/api/v1/integrations/erpnext/vehicle-transfer-request"
+
+# callback address per document type
+ENDPOINTS = {
+    "Vehicle Transfer Request": "/api/v1/integrations/erpnext/vehicle-transfer-request",
+    "Service Request": "/api/v1/integrations/erpnext/service-request",
+}
+
+# The only actions RMS accepts per document type. RMS keeps a second answer to the
+# same request as a problem and changes nothing, so each request is answered once.
+ANSWER_ACTIONS = {
+    "Vehicle Transfer Request": ["approved", "rejected"],
+    "Service Request": ["serviced", "closed"],
+}
+
+# every action this module sends (used by the retry job)
+CALLBACK_ACTIONS = [a for actions in ANSWER_ACTIONS.values() for a in actions]
 
 MAX_ATTEMPTS = 5
 BACKOFF_MINUTES = (1, 5, 15, 60)    # wait before attempt 2, 3, 4, 5
 STUCK_AFTER_MINUTES = 5             # a Pending row never attempted after this long is resent
 
-# RMS answers HTTP 200 even for a callback it cannot use; only these replies mean "accepted"
+# RMS answers every readable callback with HTTP 200 and status "received" (or "duplicate"
+# for a repeated event_id). A callback it cannot use is kept in the RMS inbox, not refused,
+# and must not be retried.
 REPLY_OK = ("received", "duplicate")
 
-# Vehicle Transfer Request status -> action sent to RMS.
-# The RMS endpoint (spec section 4) only accepts "approved" or "rejected":
-#   Completed in ERPNext -> approved (the transfer was done, RMS user then confirms)
+# Vehicle Transfer Request status -> action sent to RMS
+#   Completed in ERPNext -> approved
 #   Cancelled in ERPNext -> rejected
 # "Canceled" (one l) is the spelling shown in the ERPNext list, "Cancelled" is kept as well.
 STATUS_ACTIONS = {
@@ -30,16 +50,44 @@ STATUS_ACTIONS = {
     "Canceled": "rejected",
 }
 
-# every action this module sends (used by the retry job)
-CALLBACK_ACTIONS = ["approved", "rejected"]
+
+def _ts(value=None):
+    """Timestamp as in the RMS spec: 'YYYY-MM-DD HH:MM:SS', no microseconds."""
+    return get_datetime(value or now_datetime()).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def queue_callback(payload, ref_doctype, ref_name):
-    """Complete the envelope, log it as Pending, and send it after the save is committed."""
+def already_answered(ref_doctype, ref_name):
+    """True when this request already has an answer queued or delivered to RMS."""
+    actions = ANSWER_ACTIONS.get(ref_doctype)
+
+    if not actions:
+        return False
+
+    return bool(frappe.db.exists(SYNC_LOG, {
+        "direction": "Out",
+        "ref_doctype": ref_doctype,
+        "ref_name": ref_name,
+        "action": ["in", actions],
+        "status": ["in", ["Pending", "Success"]],
+    }))
+
+
+def queue_callback(payload, ref_doctype, ref_name, force=False):
+    """Complete the envelope, log it as Pending, and send it after the save is committed.
+
+    Used by every sender (also send_transfer_callback in rms_outbound.py), so a request is
+    answered once, whichever code asks first. force=True skips that check (see resend).
+    """
+    if not force and already_answered(ref_doctype, ref_name):
+        return None
+
     event_id = str(uuid.uuid4())
 
+    if payload.get("modified"):
+        payload["modified"] = _ts(payload["modified"])
+
     payload["event_id"] = event_id
-    payload["sent_at"] = frappe.utils.now()
+    payload["sent_at"] = _ts()
     payload["company"] = "BYKY"
 
     values = {
@@ -69,6 +117,8 @@ def queue_callback(payload, ref_doctype, ref_name):
         enqueue_after_commit=True,
     )
 
+    return log.name
+
 
 def deliver(log_name):
     """Send one logged callback to RMS and record the result."""
@@ -91,6 +141,11 @@ def deliver(log_name):
     ok, refused, code, response, error = False, False, None, None, None
 
     try:
+        path = ENDPOINTS.get(log.ref_doctype)
+
+        if not path:
+            raise ValueError(f"No RMS callback address for {log.ref_doctype}.")
+
         if not base.lower().startswith(("https://", "http://")):
             raise ValueError("RMS Base URL must start with https:// (or http:// for testing).")
 
@@ -105,7 +160,7 @@ def deliver(log_name):
             raise ValueError("RMS token is not set in RMS Settings.")
 
         result = requests.post(
-            base + ENDPOINT,
+            base + path,
             data=log.payload.encode("utf-8"),
             headers={
                 "Authorization": f"Bearer {token}",
@@ -121,7 +176,6 @@ def deliver(log_name):
         if not ok:
             error = f"RMS answered HTTP {code}"
         else:
-            # RMS returns 200 even for a callback it cannot use, so read the reply
             try:
                 body = result.json()
                 reply = body.get("status") if isinstance(body, dict) else None
@@ -131,7 +185,7 @@ def deliver(log_name):
             if reply not in REPLY_OK:
                 ok = False
                 refused = True
-                error = f"RMS did not accept the callback: {response[:500]}"
+                error = f"Unexpected reply from RMS: {response[:500]}"
 
     except Exception as e:
         error = str(e)
@@ -166,7 +220,7 @@ def retry_due():
     """Scheduler: resend callbacks that are due, or stuck Pending and never attempted."""
     base_filters = {
         "direction": "Out",
-        "ref_doctype": "Vehicle Transfer Request",
+        "ref_doctype": ["in", list(ENDPOINTS)],
         "action": ["in", CALLBACK_ACTIONS],
         "status": "Pending",
     }
@@ -195,8 +249,11 @@ def retry_due():
         deliver(name)
 
 
-def _build_payload(doc, action):
-    """Callback body exactly as in RMS spec section 4 (event_id, sent_at, company are added later)."""
+# ------------------------------------------------------------------
+# Vehicle Transfer Request  (RMS change request, item 4)
+# ------------------------------------------------------------------
+def _build_transfer_payload(doc, action):
+    """Callback body as in the RMS spec (event_id, sent_at and company are added later)."""
     data = {}
 
     if action == "approved":
@@ -217,13 +274,13 @@ def _build_payload(doc, action):
         "doctype": "Vehicle Transfer Request",
         "name": doc.get("transfer_id") or doc.name,
         "action": action,
-        "modified": str(doc.modified),
+        "modified": doc.modified,
         "data": data,
     }
 
 
 def on_status_change(doc, method=None):
-    """Vehicle Transfer Request on_update: tell RMS when it is Completed (approved) or Cancelled (rejected)."""
+    """Vehicle Transfer Request on_update: answer RMS when it is Completed (approved) or Cancelled (rejected)."""
     # a change that came FROM RMS (inbound cancel) must not be echoed back
     if frappe.flags.get("rms_inbound"):
         return
@@ -237,28 +294,18 @@ def on_status_change(doc, method=None):
     if not doc.has_value_changed("status"):
         return
 
-    # never send the same final status twice for one request
-    if frappe.db.exists(SYNC_LOG, {
-        "direction": "Out",
-        "ref_doctype": doc.doctype,
-        "ref_name": doc.name,
-        "action": action,
-        "status": ["in", ["Pending", "Success"]],
-    }):
-        return
-
-    queue_callback(_build_payload(doc, action), doc.doctype, doc.name)
+    queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name)
 
 
 def resend(name):
     """
-    Manual send for a request that is already Completed or Cancelled
+    Manual send for a Vehicle Transfer Request that is already Completed or Cancelled
     (for example one completed before this code existed). Run in bench console:
 
         from byky_app.rms_callbacks import resend
         resend("RMS-VT-00013")
 
-    Run it once per request: it skips the duplicate check on purpose.
+    Run it once per request: it skips the "already answered" check on purpose.
     """
     doc = frappe.get_doc("Vehicle Transfer Request", name)
     action = STATUS_ACTIONS.get(doc.status)
@@ -266,8 +313,59 @@ def resend(name):
     if not action:
         frappe.throw(f"{name} is {doc.status}; only Completed or Cancelled can be sent.")
 
-    queue_callback(_build_payload(doc, action), doc.doctype, doc.name)
+    queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name, force=True)
     frappe.db.commit()
+
+
+def notify_transfer_status(doc):
+    """
+    Answer RMS for a Vehicle Transfer Request whose status was set WITHOUT doc.save()
+    (frappe.db.set_value or doc.db_set do not run on_update, so on_status_change never fires).
+    Call it right after the status is set to Completed or Cancelled, for example at the
+    end of update_request_status in vehicle_transfer_stock.py:
+
+        from byky_app.rms_callbacks import notify_transfer_status
+        notify_transfer_status(doc)
+
+    Safe to call twice: a request that was already answered is skipped.
+    """
+    if frappe.flags.get("rms_inbound"):
+        return
+
+    action = STATUS_ACTIONS.get(doc.status)
+
+    if not action:
+        return
+
+    queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name)
+
+
+# ------------------------------------------------------------------
+# Service Request  (RMS change request, item 5)
+# ------------------------------------------------------------------
+def on_service_status_change(doc, method=None):
+    """Service Request on_update: answer RMS when it is Serviced (work done) or Closed (nothing done).
+
+    Point the Service Request on_update hook here instead of
+    byky_app.rms_outbound.send_service_callback, so this callback is logged and retried.
+    """
+    if frappe.flags.get("rms_inbound"):
+        return
+
+    if doc.get("status") not in ("Serviced", "Closed"):
+        return
+
+    queue_callback(
+        {
+            "doctype": "Service Request",
+            "name": doc.get("service_id") or doc.name,
+            "action": doc.status.lower(),
+            "modified": doc.modified,
+            "data": {"remarks": doc.get("remarks") or ""},
+        },
+        doc.doctype,
+        doc.name,
+    )
 
 
 # ------------------------------------------------------------------
