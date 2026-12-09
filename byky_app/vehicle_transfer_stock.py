@@ -2,6 +2,8 @@ import re
 
 import frappe
 
+from byky_app.rms_callbacks import approved_rows, notify_transfer_status
+
 # Stock Entry Type used for vehicle transfers (Stock Entry -> Stock Entry Type)
 ENTRY_TYPE = "Vehicle Transfer"
 
@@ -24,13 +26,16 @@ def _vehicles_of(request):
     """
     [(vehicle_number, item_code), ...] for the request.
 
-    - RMS requests: one entry per row of the vehicles table. The vehicle type
-      is taken from the row, or else from the item of the vehicle's Serial No.
+    - RMS requests: one entry per APPROVED row of the vehicles table (rows ticked
+      "approved"; all rows when none is ticked, see approved_rows in rms_callbacks.py).
+      These are the same vehicles that the "approved" callback tells RMS about, so a
+      vehicle that was not approved is not moved. The vehicle type is taken from the
+      row, or else from the item of the vehicle's Serial No.
     - Older requests with a single vehicle in the header fields still work.
     """
     vehicles = []
 
-    for row in request.get(VEHICLES_TABLE) or []:
+    for row in approved_rows(request):
         number = (row.get("vehicle_number") or "").strip()
 
         if not number:
@@ -170,8 +175,7 @@ def update_request_status(doc, method=None):
     status = STATUS_ON_SUBMIT if method == "on_submit" else STATUS_ON_CANCEL
     frappe.db.set_value("Vehicle Transfer Request", name, "status", status)
 
-    # set_value does not run on_update, so tell RMS here when the transfer is completed
+    # set_value does not run on_update, so tell RMS here. A request that was already
+    # answered (approved) is skipped, so RMS gets one answer only.
     if method == "on_submit":
-        from byky_app.rms_callbacks import notify_transfer_status
-
         notify_transfer_status(frappe.get_doc("Vehicle Transfer Request", name))

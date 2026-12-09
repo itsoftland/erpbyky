@@ -12,6 +12,8 @@ import frappe
 import requests
 from frappe.utils import add_to_date, now_datetime
 
+from byky_app.rms_callbacks import to_rms_ts
+
 
 # ============================================================
 # RMS API CONFIGURATION
@@ -24,8 +26,9 @@ from frappe.utils import add_to_date, now_datetime
 # Confirm the key names with the RMS team.
 
 # Item Group Category Types that are sent to RMS (Item Groups, and the Items
-# that belong to them). Spare, Scarp and ReUse Spare are never sent.
-RMS_CATEGORY_TYPES = ["Vehicle", "Asset"]
+# that belong to them). RMS change request item 9: vehicle groups only, and only
+# Items that have serial numbers. Asset, Spare, Scarp and ReUse Spare are not sent.
+RMS_CATEGORY_TYPES = ["Vehicle"]
 
 # Serial Nos are sent to RMS as vehicles only when the item's Item Group has
 # this Category Type. Asset groups never produce vehicles.
@@ -155,6 +158,8 @@ SYNC_MAP = {
             "disabled",
             "description",
         ],
+        # Only Items that have serial numbers (change request item 9).
+        "sync_when": {"has_serial_no": [1]},
         # An Item is sent only when its Item Group's Category Type qualifies.
         # The group is looked up live, so no field is needed on Item and
         # nothing goes stale when a group's Category Type changes.
@@ -205,41 +210,10 @@ SYNC_MAP = {
         ],
     },
 
-    # Requests created by RMS itself come in through rms_inbound.py and are not
-    # echoed back. What goes to RMS is every later change (mainly status), and
-    # requests created in ERPNext. The initial load skips them: RMS does not
-    # hold ERPNext-created history to match against.
-    "Vehicle Transfer Request": {
-        "path": "/vehicle-transfer-request",
-        "fields": [
-            "name",
-            "transfer_id",
-            "vehicle_number",
-            "status",
-            "requested_on",
-            "source_branch",
-            "source_warehouse",
-            "target_branch",
-            "target_warehouse",
-        ],
-        "skip_initial_load": True,
-    },
-
-    "Service Request": {
-        "path": "/service-request",
-        "fields": [
-            "name",
-            "service_id",
-            "vehicle_number",
-            "status",
-            "complaint_type",
-            "complaint_details",
-            "brand",
-            "vehicle_type",
-            "category",
-        ],
-        "skip_initial_load": True,
-    },
+    # Vehicle Transfer Request and Service Request are NOT here on purpose.
+    # They come in through rms_inbound.py and are answered ONLY by the approved /
+    # rejected and serviced / closed callbacks in rms_callbacks.py. RMS records any
+    # other action sent to those addresses as a problem (change request 6.3).
 }
 
 # Minutes to wait after attempt 1, 2, 3 ... (the last value repeats).
@@ -377,8 +351,8 @@ def build_payload(doc, action, event_id, settings=None):
         "doctype": doc.doctype,
         "name": doc.name,
         "action": action,
-        "modified": str(doc.modified),
-        "sent_at": str(now_datetime()),
+        "modified": to_rms_ts(doc.modified),   # RMS reads Asia/Dubai (item 8)
+        "sent_at": to_rms_ts(),
         "company": company,
         "data": _build_data(doc, action),
     }
@@ -518,12 +492,14 @@ def notify_rms(doctype, name, action="update"):
     """
     Send the current state of a record to RMS.
 
-    Use this after code changes a field with frappe.db.set_value or db_set
-    (for example closing a Service Request when a Service Entry is submitted).
-    Those writes do not run on_update, so RMS would never hear of the change.
+    Use this after code changes a field of a master record with frappe.db.set_value
+    or db_set. Those writes do not run on_update, so RMS would never hear of the change.
 
         from byky_app.rms_sync import notify_rms
-        notify_rms("Service Request", service_request_name)
+        notify_rms("Serial No", serial_no_name)
+
+    Not for Vehicle Transfer Request or Service Request: those are answered with
+    rms_callbacks.notify_transfer_status / notify_service_status.
     """
     if doctype not in SYNC_MAP:
         return
@@ -714,10 +690,6 @@ def send(log_name):
     base_lower = base_url.lower()
 
     # both http:// and https:// are accepted
-    if not base_lower.startswith(("https://", "http://")):
-        log.db_set("error", "RMS Base URL must start with https:// (or http:// for testing).")
-        return log.status
-
     if base_lower.startswith("http://") and not frappe.conf.developer_mode:
         # allowed for now, but the credentials travel unencrypted: use HTTPS before go-live
         frappe.log_error(
@@ -738,7 +710,7 @@ def send(log_name):
         doc = frappe.get_doc(log.ref_doctype, log.ref_name)
         payload = build_payload(doc, log.action, log.event_id, settings)
 
-    payload["sent_at"] = str(now_datetime())
+    payload["sent_at"] = to_rms_ts()
 
     body = json.dumps(payload, default=str)
 
@@ -1041,6 +1013,8 @@ def retry_failed(limit=200):
         filters={
             "status": ["in", ["Pending", "Retrying"]],
             "next_retry": ["<=", now_datetime()],
+            # callbacks (transfer / service) are retried by rms_callbacks.retry_due
+            "ref_doctype": ["in", list(SYNC_MAP)],
         },
         pluck="name",
         order_by="next_retry asc",
@@ -1365,85 +1339,7 @@ def migrate_legacy_logs():
     )
 
     frappe.db.commit()
-    
-    
-# ============================================================
-# VEHICLE TRANSFER REQUEST -> STOCK ENTRY (the "Create > Stock Entry" button)
-# ============================================================
-
-VEHICLE_TRANSFER_ENTRY_TYPE = "Vehicle Transfer"
-
-# fieldname of the "Is Warehouse storage" checkbox on Stock Entry
-# (the first one that exists on the DocType is used)
-VEHICLE_TRANSFER_STORAGE_FLAGS = (
-    "custom_is_warehouse_storage",
-    "custom_is_warehouse_storage_",
-)
 
 
-@frappe.whitelist()
-def make_stock_entry(source_name):
-    """
-    Build an UNSAVED Stock Entry from a Vehicle Transfer Request. The form
-    opens filled in; the user checks it and saves.
-    """
-    request = frappe.get_doc("Vehicle Transfer Request", source_name)
-    request.check_permission("read")
-
-    required = (
-        ("source_warehouse", "Source Warehouse"),
-        ("target_warehouse", "Target Warehouse"),
-        ("vehicle_type", "Vehicle Type"),
-        ("vehicle_number", "Vehicle Number"),
-    )
-
-    missing = [label for field, label in required if not request.get(field)]
-
-    if missing:
-        frappe.throw(f"The request has no {', '.join(missing)}.")
-
-    entry_type = VEHICLE_TRANSFER_ENTRY_TYPE
-    purpose = frappe.db.get_value("Stock Entry Type", entry_type, "purpose")
-
-    if purpose is None and not frappe.db.exists("Stock Entry Type", entry_type):
-        frappe.throw(f"Stock Entry Type '{entry_type}' does not exist.")
-
-    meta = frappe.get_meta("Stock Entry")
-    flag = next(
-        (f for f in VEHICLE_TRANSFER_STORAGE_FLAGS if meta.has_field(f)), None
-    )
-
-    if not flag:
-        frappe.throw(
-            "Stock Entry has no 'Is Warehouse storage' field. Tried: "
-            + ", ".join(VEHICLE_TRANSFER_STORAGE_FLAGS)
-            + ". Put the real fieldname in VEHICLE_TRANSFER_STORAGE_FLAGS."
-        )
-
-    entry = frappe.new_doc("Stock Entry")
-    entry.stock_entry_type = entry_type
-    entry.purpose = purpose or "Material Transfer"
-    entry.company = frappe.db.get_value("Warehouse", request.source_warehouse, "company")
-    entry.set(flag, 1)
-
-    # also how the button finds an earlier Stock Entry for this request
-    entry.remarks = (
-        f"Vehicle Transfer Request: {request.name} "
-        f"({request.source_branch} to {request.target_branch})"
-    )
-
-    row = {
-        "item_code": request.vehicle_type,
-        "qty": 1,
-        "s_warehouse": request.source_warehouse,
-        "t_warehouse": request.target_warehouse,
-        "serial_no": request.vehicle_number,
-    }
-
-    # ERPNext v15: serial numbers typed in the row, no bundle needed first
-    if frappe.get_meta("Stock Entry Detail").has_field("use_serial_batch_fields"):
-        row["use_serial_batch_fields"] = 1
-
-    entry.append("items", row)
-
-    return entry
+# The Vehicle Transfer Request -> Stock Entry code (make_stock_entry) lives in
+# byky_app/vehicle_transfer_stock.py. The old single-vehicle copy that was here is removed.

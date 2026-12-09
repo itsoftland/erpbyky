@@ -1,25 +1,52 @@
 """Sends callbacks to RMS, logged in RMS Sync Log, with retry.
 
-  Vehicle Transfer Request -> approved / rejected   (RMS change request, item 4)
-  Service Request          -> serviced / closed     (RMS change request, item 5)
+RMS change request of 30 November 2026:
+
+  Vehicle Transfer Request -> approved / rejected   (item 4)
+  Service Request          -> serviced / closed     (item 5)
+
+WORKFLOW (Vehicle Transfer Request)
+
+  RMS creates it (status Open, named by transfer_id)       rms_inbound.py
+    |-- RMS cancels while still Open -> Cancelled           rms_inbound.py (no callback)
+    |-- ERPNext user ticks the approved vehicles and
+    |   sets Approved   -> callback "approved" + vehicles   <- this file
+    |-- ERPNext user sets Rejected / Cancelled
+    |                     -> callback "rejected"            <- this file
+    '-- Create > Stock Entry (only the approved vehicles) -> Completed
+                          (already answered, nothing more is sent)
+
+  RMS keeps a second answer to the same request as a problem, so every request is
+  answered ONCE: the first of Approved / Completed (approved) or Rejected / Cancelled
+  (rejected) that happens wins.
+
+WORKFLOW (Service Request)
+
+  RMS creates it (named by service_id)                      rms_inbound.py
+    '-- Serviced (work done) or Closed (nothing done)
+                          -> callback "serviced" / "closed" <- this file
 """
 
 import uuid
+from zoneinfo import ZoneInfo
 
 import frappe
 import requests
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 
 SYNC_LOG = "RMS Sync Log"
 SETTINGS = "RMS Settings"
-# RMS Settings fields: the first one that has a value is used
-BASE_URL_FIELDS = ("rms_base_url", "base_url")
-TOKEN_FIELDS = ("rms_token", "auth_token", "token")
+# RMS Settings fields. base_url already ends with /api/v1/integrations/erpnext,
+# so only the short address of each callback is added to it.
+BASE_URL_FIELD = "base_url"
+TOKEN_FIELD = "auth_token"
 
-# callback address per document type
+# RMS reads and orders messages in this timezone (change request item 8)
+RMS_TIMEZONE = "Asia/Dubai"
+
 ENDPOINTS = {
-    "Vehicle Transfer Request": "/api/v1/integrations/erpnext/vehicle-transfer-request",
-    "Service Request": "/api/v1/integrations/erpnext/service-request",
+    "Vehicle Transfer Request": "/vehicle-transfer-request",
+    "Service Request": "/service-request",
 }
 
 # The only actions RMS accepts per document type. RMS keeps a second answer to the
@@ -36,50 +63,98 @@ MAX_ATTEMPTS = 5
 BACKOFF_MINUTES = (1, 5, 15, 60)    # wait before attempt 2, 3, 4, 5
 STUCK_AFTER_MINUTES = 5             # a Pending row never attempted after this long is resent
 
+# HTTP codes that are worth trying again (besides 5xx and network errors)
+RETRY_CODES = (408, 429)
+
 # RMS answers every readable callback with HTTP 200 and status "received" (or "duplicate"
-# for a repeated event_id). A callback it cannot use is kept in the RMS inbox, not refused,
-# and must not be retried.
+# for a repeated event_id). A callback it cannot use (unknown id, transfer already cancelled
+# in RMS, second answer) is kept in the RMS inbox, not refused, and must not be retried.
 REPLY_OK = ("received", "duplicate")
 
-# Vehicle Transfer Request status -> action sent to RMS
-#   Completed in ERPNext -> approved
-#   Cancelled in ERPNext -> rejected
+# Vehicle Transfer Request status -> action sent to RMS (the FIRST one reached wins)
+#   Approved  / Completed -> approved
+#   Rejected  / Cancelled -> rejected
 # "Canceled" (one l) is the spelling shown in the ERPNext list, "Cancelled" is kept as well.
+# Remove a line here if that status must not answer RMS.
 STATUS_ACTIONS = {
+    "Approved": "approved",
     "Completed": "approved",
+    "Rejected": "rejected",
     "Cancelled": "rejected",
     "Canceled": "rejected",
 }
 
+# Service Request status -> action sent to RMS
+#   Serviced = work was done          Closed = nothing was done (e.g. no fault found)
+SERVICE_ACTIONS = {
+    "Serviced": "serviced",
+    "Closed": "closed",
+}
 
-def _ts(value=None):
-    """Timestamp as in the RMS spec: 'YYYY-MM-DD HH:MM:SS', no microseconds."""
-    return get_datetime(value or now_datetime()).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _first_value(settings, fieldnames):
-    for fieldname in fieldnames:
-        value = settings.get(fieldname)
-
-        if value:
-            return str(value)
-
-    return ""
+# When the "approved" tick is not set on any vehicle row, send (and move) ALL rows.
+# False = an untouched table approves nothing.
+ALL_VEHICLES_IF_NONE_TICKED = True
 
 
-def _first_password(settings, fieldnames):
-    meta = frappe.get_meta(SETTINGS)
+# ------------------------------------------------------------------
+# Time (change request item 8)
+# ------------------------------------------------------------------
+def _system_tz():
+    try:
+        return frappe.utils.get_system_timezone()
+    except Exception:
+        return frappe.db.get_single_value("System Settings", "time_zone") or RMS_TIMEZONE
 
-    for fieldname in fieldnames:
-        if not meta.has_field(fieldname):
-            continue
 
-        value = settings.get_password(fieldname, raise_exception=False)
+def to_rms_ts(value=None):
+    """
+    ERPNext time (system timezone) -> RMS time: 'YYYY-MM-DD HH:MM:SS' in Asia/Dubai,
+    no microseconds. Use it for every time that is sent to RMS, also in rms_sync.py.
+    """
+    dt = get_datetime(value or now_datetime())
 
-        if value:
-            return value
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(_system_tz()))
 
-    return None
+    return dt.astimezone(ZoneInfo(RMS_TIMEZONE)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def from_rms_ts(value):
+    """RMS time (Asia/Dubai) -> naive datetime in the ERPNext system timezone."""
+    try:
+        dt = get_datetime(value)
+    except Exception:
+        return value
+
+    if dt is None:
+        return value
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(RMS_TIMEZONE))
+
+    return dt.astimezone(ZoneInfo(_system_tz())).replace(tzinfo=None)
+
+
+def _auth_headers(settings, body, token):
+    """Same headers as the master-data sends in rms_sync.py (Bearer token and signature)."""
+    try:
+        from byky_app.rms_sync import _headers
+    except ImportError:
+        return {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    headers = dict(_headers(settings, body))
+    headers.setdefault("Content-Type", "application/json")
+    return headers
+
+
+def _log_filters(**filters):
+    """Filters for RMS Sync Log, leaving out fields a site does not have."""
+    meta = frappe.get_meta(SYNC_LOG)
+
+    if meta.has_field("direction"):
+        filters["direction"] = "Out"
+
+    return filters
 
 
 def already_answered(ref_doctype, ref_name):
@@ -89,20 +164,19 @@ def already_answered(ref_doctype, ref_name):
     if not actions:
         return False
 
-    return bool(frappe.db.exists(SYNC_LOG, {
-        "direction": "Out",
-        "ref_doctype": ref_doctype,
-        "ref_name": ref_name,
-        "action": ["in", actions],
-        "status": ["in", ["Pending", "Success"]],
-    }))
+    return bool(frappe.db.exists(SYNC_LOG, _log_filters(
+        ref_doctype=ref_doctype,
+        ref_name=ref_name,
+        action=["in", actions],
+        status=["in", ["Pending", "Success"]],
+    )))
 
 
 def queue_callback(payload, ref_doctype, ref_name, force=False):
     """Complete the envelope, log it as Pending, and send it after the save is committed.
 
-    Used by every sender (also send_transfer_callback in rms_outbound.py), so a request is
-    answered once, whichever code asks first. force=True skips that check (see resend).
+    Used by every sender, so a request is answered once, whichever code asks first.
+    force=True skips that check (see resend).
     """
     if not force and already_answered(ref_doctype, ref_name):
         return None
@@ -110,10 +184,10 @@ def queue_callback(payload, ref_doctype, ref_name, force=False):
     event_id = str(uuid.uuid4())
 
     if payload.get("modified"):
-        payload["modified"] = _ts(payload["modified"])
+        payload["modified"] = to_rms_ts(payload["modified"])
 
     payload["event_id"] = event_id
-    payload["sent_at"] = _ts()
+    payload["sent_at"] = to_rms_ts()
     payload["company"] = "BYKY"
 
     values = {
@@ -161,8 +235,15 @@ def deliver(log_name):
         return
 
     settings = frappe.get_single(SETTINGS)
-    base = _first_value(settings, BASE_URL_FIELDS).strip().rstrip("/")
-    token = _first_password(settings, TOKEN_FIELDS)
+
+    # sending is switched off in RMS Settings: the row stays Pending
+    if not settings.get("enabled"):
+        return
+
+    base = str(settings.get(BASE_URL_FIELD) or "").strip().rstrip("/")
+    token = settings.get_password(TOKEN_FIELD, raise_exception=False)
+    max_attempts = cint(settings.get("max_attempts")) or MAX_ATTEMPTS
+    timeout = cint(settings.get("timeout")) or 20
 
     ok, refused, code, response, error = False, False, None, None, None
 
@@ -173,10 +254,7 @@ def deliver(log_name):
             raise ValueError(f"No RMS callback address for {log.ref_doctype}.")
 
         if not base:
-            raise ValueError(
-                "RMS Base URL is empty in RMS Settings (fields checked: "
-                + ", ".join(BASE_URL_FIELDS) + ")."
-            )
+            raise ValueError("RMS Base URL is empty in RMS Settings.")
 
         if not base.lower().startswith(("https://", "http://")):
             raise ValueError(
@@ -184,26 +262,20 @@ def deliver(log_name):
             )
 
         if base.lower().startswith("http://"):
-            # the bearer token travels unencrypted: use HTTPS before go-live
+            # the token travels unencrypted: use HTTPS before go-live
             frappe.log_error(
                 title="RMS callback uses plain HTTP",
                 message="RMS Base URL is http://. Switch to https:// before go-live.",
             )
 
         if not token:
-            raise ValueError(
-                "RMS token is empty in RMS Settings (fields checked: "
-                + ", ".join(TOKEN_FIELDS) + ")."
-            )
+            raise ValueError("RMS Auth Token is empty in RMS Settings.")
 
         result = requests.post(
             base + path,
             data=log.payload.encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            timeout=20,
+            headers=_auth_headers(settings, log.payload, token),
+            timeout=timeout,
         )
 
         code = result.status_code
@@ -236,8 +308,13 @@ def deliver(log_name):
         log.status = "Success"
         log.next_retry = None
 
-    elif refused or (code and 400 <= code < 500) or log.attempts >= MAX_ATTEMPTS:
-        # RMS refused the data, or too many tries: stop
+    elif (
+        refused
+        or (code and 400 <= code < 500 and code not in RETRY_CODES)
+        or log.attempts >= max_attempts
+    ):
+        # RMS refused the data (or the token), or too many tries: stop.
+        # Fix the cause, then use resend() for a transfer.
         log.status = "Failed"
         log.next_retry = None
 
@@ -255,12 +332,11 @@ def deliver(log_name):
 
 def retry_due():
     """Scheduler: resend callbacks that are due, or stuck Pending and never attempted."""
-    base_filters = {
-        "direction": "Out",
-        "ref_doctype": ["in", list(ENDPOINTS)],
-        "action": ["in", CALLBACK_ACTIONS],
-        "status": "Pending",
-    }
+    base_filters = _log_filters(
+        ref_doctype=["in", list(ENDPOINTS)],
+        action=["in", CALLBACK_ACTIONS],
+        status="Pending",
+    )
 
     # 1. retries whose Next Retry time has come
     due = frappe.get_all(
@@ -287,19 +363,29 @@ def retry_due():
 
 
 # ------------------------------------------------------------------
-# Vehicle Transfer Request  (RMS change request, item 4)
+# Vehicle Transfer Request  (change request item 4)
 # ------------------------------------------------------------------
+def approved_rows(doc):
+    """
+    The vehicle rows that are approved: the rows ticked "approved". Used for the callback
+    AND for the Stock Entry, so what RMS is told and what is moved are the same vehicles.
+    """
+    rows = [r for r in (doc.get("vehicles") or []) if r.get("vehicle_number")]
+    ticked = [r for r in rows if r.get("approved")]
+
+    if ticked:
+        return ticked
+
+    return rows if ALL_VEHICLES_IF_NONE_TICKED else []
+
+
 def _build_transfer_payload(doc, action):
     """Callback body as in the RMS spec (event_id, sent_at and company are added later)."""
     data = {}
 
     if action == "approved":
-        # approved vehicle numbers as strings; a vehicle not listed is treated as not approved.
-        # The Stock Entry moves every row of the table, so when no row is ticked
-        # "approved" the whole table is sent instead of an empty list.
-        rows = [r for r in (doc.get("vehicles") or []) if r.get("vehicle_number")]
-        chosen = [r for r in rows if r.get("approved")] or rows
-        data["vehicles"] = [r.get("vehicle_number") for r in chosen]
+        # approved vehicle numbers as strings; a vehicle not listed is treated as not approved
+        data["vehicles"] = [str(r.get("vehicle_number")).strip() for r in approved_rows(doc)]
         remarks = doc.get("remarks")
     else:
         remarks = doc.get("cancel_reason") or doc.get("remarks")
@@ -309,60 +395,52 @@ def _build_transfer_payload(doc, action):
 
     return {
         "doctype": "Vehicle Transfer Request",
-        "name": doc.get("transfer_id") or doc.name,
+        "name": doc.get("transfer_id") or doc.name,     # RMS-VT-00001
         "action": action,
         "modified": doc.modified,
         "data": data,
     }
 
 
+def _transfer_action(doc):
+    """'approved' / 'rejected' when this save just moved the request there, else None."""
+    if doc.has_value_changed("status"):
+        action = STATUS_ACTIONS.get(doc.status)
+
+        if action:
+            return action
+
+    # a submittable Vehicle Transfer Request: submit = approved, cancel = rejected
+    if frappe.get_meta(doc.doctype).is_submittable and doc.has_value_changed("docstatus"):
+        if doc.docstatus == 1:
+            return "approved"
+
+        if doc.docstatus == 2:
+            return "rejected"
+
+    return None
+
+
 def on_status_change(doc, method=None):
-    """Vehicle Transfer Request on_update: answer RMS when it is Completed (approved) or Cancelled (rejected)."""
+    """Vehicle Transfer Request on_update: answer RMS when it is approved or rejected."""
     # a change that came FROM RMS (inbound cancel) must not be echoed back
     if frappe.flags.get("rms_inbound"):
         return
 
-    action = STATUS_ACTIONS.get(doc.status)
+    action = _transfer_action(doc)
 
     if not action:
-        return
-
-    # only on the save where the status actually changed
-    if not doc.has_value_changed("status"):
         return
 
     queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name)
-
-
-def resend(name):
-    """
-    Manual send for a Vehicle Transfer Request that is already Completed or Cancelled
-    (for example one completed before this code existed). Run in bench console:
-
-        from byky_app.rms_callbacks import resend
-        resend("RMS-VT-00013")
-
-    Run it once per request: it skips the "already answered" check on purpose.
-    """
-    doc = frappe.get_doc("Vehicle Transfer Request", name)
-    action = STATUS_ACTIONS.get(doc.status)
-
-    if not action:
-        frappe.throw(f"{name} is {doc.status}; only Completed or Cancelled can be sent.")
-
-    queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name, force=True)
-    frappe.db.commit()
 
 
 def notify_transfer_status(doc):
     """
     Answer RMS for a Vehicle Transfer Request whose status was set WITHOUT doc.save()
     (frappe.db.set_value or doc.db_set do not run on_update, so on_status_change never fires).
-    Call it right after the status is set to Completed or Cancelled, for example at the
-    end of update_request_status in vehicle_transfer_stock.py:
-
-        from byky_app.rms_callbacks import notify_transfer_status
-        notify_transfer_status(doc)
+    Call it right after the status is set, as update_request_status in
+    vehicle_transfer_stock.py does.
 
     Safe to call twice: a request that was already answered is skipped.
     """
@@ -377,32 +455,84 @@ def notify_transfer_status(doc):
     queue_callback(_build_transfer_payload(doc, action), doc.doctype, doc.name)
 
 
+@frappe.whitelist()
+def resend(name):
+    """
+    Manual send for a Vehicle Transfer Request that has an answer status (Approved, Completed,
+    Rejected, Cancelled), for example one answered before this code existed, or one whose
+    callback Failed. System Manager only.
+
+    From the System Console (it blocks import, so call it by its path):
+
+        print(frappe.call("byky_app.rms_callbacks.resend", name="RMS-VT-00013"))
+
+    From bench console:
+
+        from byky_app.rms_callbacks import resend
+        resend("RMS-VT-00013")
+
+    It skips the "already answered" check on purpose, so do not run it for a request
+    whose callback is Success: RMS would keep the second answer as a problem.
+    """
+    frappe.only_for("System Manager")
+
+    doc = frappe.get_doc("Vehicle Transfer Request", name)
+    action = STATUS_ACTIONS.get(doc.status)
+
+    if not action:
+        frappe.throw(f"{name} is {doc.status}; only {', '.join(STATUS_ACTIONS)} can be sent.")
+
+    log_name = queue_callback(
+        _build_transfer_payload(doc, action), doc.doctype, doc.name, force=True
+    )
+    frappe.db.commit()
+
+    return f"Queued {action} for {name} (RMS Sync Log {log_name})"
+
+
 # ------------------------------------------------------------------
-# Service Request  (RMS change request, item 5)
+# Service Request  (change request item 5)
 # ------------------------------------------------------------------
+def _build_service_payload(doc, action):
+    return {
+        "doctype": "Service Request",
+        "name": doc.get("service_id") or doc.name,      # RMS-SRV-ZP1-00001
+        "action": action,
+        "modified": doc.modified,
+        # serviced: what was done; closed: why nothing was done
+        "data": {"remarks": doc.get("remarks") or ""},
+    }
+
+
 def on_service_status_change(doc, method=None):
     """Service Request on_update: answer RMS when it is Serviced (work done) or Closed (nothing done).
 
-    Point the Service Request on_update hook here instead of
-    byky_app.rms_outbound.send_service_callback, so this callback is logged and retried.
+    Point the Service Request on_update hook here (not at rms_outbound.send_service_callback).
     """
     if frappe.flags.get("rms_inbound"):
         return
 
-    if doc.get("status") not in ("Serviced", "Closed"):
+    action = SERVICE_ACTIONS.get(doc.get("status"))
+
+    if not action:
         return
 
-    queue_callback(
-        {
-            "doctype": "Service Request",
-            "name": doc.get("service_id") or doc.name,
-            "action": doc.status.lower(),
-            "modified": doc.modified,
-            "data": {"remarks": doc.get("remarks") or ""},
-        },
-        doc.doctype,
-        doc.name,
-    )
+    queue_callback(_build_service_payload(doc, action), doc.doctype, doc.name)
+
+
+def notify_service_status(doc):
+    """
+    Same as notify_transfer_status, for a Service Request whose status was set WITHOUT
+    doc.save() (for example when a Service Entry is submitted and sets the Service Request
+    with frappe.db.set_value). Call it right after that, with the reloaded Service Request:
+
+        from byky_app.rms_callbacks import notify_service_status
+        notify_service_status(frappe.get_doc("Service Request", name))
+    """
+    if frappe.flags.get("rms_inbound"):
+        return
+
+    on_service_status_change(doc)
 
 
 # ------------------------------------------------------------------
