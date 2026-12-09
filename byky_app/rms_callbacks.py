@@ -12,8 +12,9 @@ from frappe.utils import add_to_date, get_datetime, now_datetime
 
 SYNC_LOG = "RMS Sync Log"
 SETTINGS = "RMS Settings"
-BASE_URL_FIELD = "rms_base_url"     # confirmed from rms_outbound.py
-TOKEN_FIELD = "rms_token"           # confirmed from rms_outbound.py
+# RMS Settings fields: the first one that has a value is used
+BASE_URL_FIELDS = ("rms_base_url", "base_url")
+TOKEN_FIELDS = ("rms_token", "auth_token", "token")
 
 # callback address per document type
 ENDPOINTS = {
@@ -54,6 +55,31 @@ STATUS_ACTIONS = {
 def _ts(value=None):
     """Timestamp as in the RMS spec: 'YYYY-MM-DD HH:MM:SS', no microseconds."""
     return get_datetime(value or now_datetime()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _first_value(settings, fieldnames):
+    for fieldname in fieldnames:
+        value = settings.get(fieldname)
+
+        if value:
+            return str(value)
+
+    return ""
+
+
+def _first_password(settings, fieldnames):
+    meta = frappe.get_meta(SETTINGS)
+
+    for fieldname in fieldnames:
+        if not meta.has_field(fieldname):
+            continue
+
+        value = settings.get_password(fieldname, raise_exception=False)
+
+        if value:
+            return value
+
+    return None
 
 
 def already_answered(ref_doctype, ref_name):
@@ -135,8 +161,8 @@ def deliver(log_name):
         return
 
     settings = frappe.get_single(SETTINGS)
-    base = str(settings.get(BASE_URL_FIELD) or "").strip().rstrip("/")
-    token = settings.get_password(TOKEN_FIELD, raise_exception=False)
+    base = _first_value(settings, BASE_URL_FIELDS).strip().rstrip("/")
+    token = _first_password(settings, TOKEN_FIELDS)
 
     ok, refused, code, response, error = False, False, None, None, None
 
@@ -146,8 +172,16 @@ def deliver(log_name):
         if not path:
             raise ValueError(f"No RMS callback address for {log.ref_doctype}.")
 
+        if not base:
+            raise ValueError(
+                "RMS Base URL is empty in RMS Settings (fields checked: "
+                + ", ".join(BASE_URL_FIELDS) + ")."
+            )
+
         if not base.lower().startswith(("https://", "http://")):
-            raise ValueError("RMS Base URL must start with https:// (or http:// for testing).")
+            raise ValueError(
+                f"RMS Base URL '{base}' must start with https:// (or http:// for testing)."
+            )
 
         if base.lower().startswith("http://"):
             # the bearer token travels unencrypted: use HTTPS before go-live
@@ -157,7 +191,10 @@ def deliver(log_name):
             )
 
         if not token:
-            raise ValueError("RMS token is not set in RMS Settings.")
+            raise ValueError(
+                "RMS token is empty in RMS Settings (fields checked: "
+                + ", ".join(TOKEN_FIELDS) + ")."
+            )
 
         result = requests.post(
             base + path,
