@@ -257,12 +257,12 @@ def _build_transfer_payload(doc, action):
     data = {}
 
     if action == "approved":
-        # approved vehicle numbers as strings; a vehicle not listed is treated as not approved
-        data["vehicles"] = [
-            row.get("vehicle_number")
-            for row in (doc.get("vehicles") or [])
-            if row.get("approved") and row.get("vehicle_number")
-        ]
+        # approved vehicle numbers as strings; a vehicle not listed is treated as not approved.
+        # The Stock Entry moves every row of the table, so when no row is ticked
+        # "approved" the whole table is sent instead of an empty list.
+        rows = [r for r in (doc.get("vehicles") or []) if r.get("vehicle_number")]
+        chosen = [r for r in rows if r.get("approved")] or rows
+        data["vehicles"] = [r.get("vehicle_number") for r in chosen]
         remarks = doc.get("remarks")
     else:
         remarks = doc.get("cancel_reason") or doc.get("remarks")
