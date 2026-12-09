@@ -142,10 +142,10 @@ INBOUND = {
             "service_id": "service_id",
             "vehicle_number": "vehicle_number",
             "complaint_type": "complaint_type",
-            "complaint_details": "complaint_details",
+            "complaint_details": "compliant_details",
             "brand": "brand",
-            "vehicle_type": "vehicle_type",
-            "category": "category",
+            "vehicle_type": "item",
+            "category": "item_group",
         },
         "required": ["service_id", "vehicle_number"],
         "vehicle_field": "vehicle_number",
@@ -472,9 +472,27 @@ def _create(cfg, body, data, event_id):
 
         if df and df.fieldtype == "Link" and df.options and not frappe.db.exists(df.options, value):
             errors.append(f"{df.label or field}: {df.options} '{value}' does not exist in ERPNext.")
-
     if errors:
         return _reply("rejected", 422, errors=sorted(set(errors)))
+
+    # Service Request: fill Vehicle Type, Brand and Category from the vehicle's
+    # Item when RMS did not send them.
+    if cfg["doctype"] == "Service Request" and values.get("vehicle_number"):
+        item = _vehicle_type_of(values["vehicle_number"])
+
+        if item:
+            if meta.has_field("item") and not values.get("item"):
+                values["item"] = item
+
+            if meta.has_field("brand") and not values.get("brand"):
+                brand = frappe.db.get_value("Item", item, "brand")
+                if brand:
+                    values["brand"] = brand
+
+            if meta.has_field("item_group") and not values.get("item_group"):
+                group = frappe.db.get_value("Item", item, "item_group")
+                if group:
+                    values["item_group"] = group
 
     if meta.has_field("rms_event_id"):
         values["rms_event_id"] = event_id

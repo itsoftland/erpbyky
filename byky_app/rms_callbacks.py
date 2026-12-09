@@ -505,15 +505,13 @@ def _build_service_payload(doc, action):
 
 
 def on_service_status_change(doc, method=None):
-    """Service Request on_update: answer RMS when it is Serviced (work done) or Closed (nothing done).
-
-    Point the Service Request on_update hook here (not at rms_outbound.send_service_callback).
-    """
     if frappe.flags.get("rms_inbound"):
         return
 
-    action = SERVICE_ACTIONS.get(doc.get("status"))
+    if not doc.has_value_changed("status"):
+        return
 
+    action = SERVICE_ACTIONS.get(doc.get("status"))
     if not action:
         return
 

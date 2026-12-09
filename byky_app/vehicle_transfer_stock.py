@@ -61,12 +61,14 @@ def make_stock_entry(source_name):
 
         Stock Entry Type       = Vehicle Transfer
         Is Warehouse storage   = ticked
-        one item row per vehicle:
+        one item row per Item (vehicle type):
             s_warehouse = request.source_warehouse
             t_warehouse = request.target_warehouse
-            item_code   = the vehicle's type (Item)
-            serial_no   = the vehicle number
-            qty         = 1
+            item_code   = the vehicle type (Item)
+            serial_no   = the vehicle numbers of that item, one per line
+            qty         = number of vehicles of that item
+
+    Example: XP23 and MO368 (both Monaco) -> ONE row, Monaco, qty 2.
 
     Called by the "Create > Stock Entry" button through
     frappe.model.open_mapped_doc.
@@ -130,22 +132,34 @@ def make_stock_entry(source_name):
 
     use_fields = frappe.get_meta("Stock Entry Detail").has_field("use_serial_batch_fields")
 
+    # group the vehicles by Item: one row per Item, keeping the request's order
+    groups = {}
+
     for number, item_code in vehicles:
+        groups.setdefault(item_code, []).append(number)
+
+    for item_code, numbers in groups.items():
         stock_uom = frappe.db.get_value("Item", item_code, "stock_uom")
 
         if not stock_uom:
-            frappe.throw(f"Item '{item_code}' (vehicle {number}) has no Stock UOM set in the Item master.")
+            frappe.throw(
+                f"Item '{item_code}' (vehicles {', '.join(numbers)}) has no Stock UOM "
+                f"set in the Item master."
+            )
+
+        qty = len(numbers)
 
         row = {
             "item_code": item_code,
-            "qty": 1,
+            "qty": qty,
             "uom": stock_uom,
             "stock_uom": stock_uom,
             "conversion_factor": 1,
-            "transfer_qty": 1,
+            "transfer_qty": qty,
             "s_warehouse": request.source_warehouse,
             "t_warehouse": request.target_warehouse,
-            "serial_no": number,
+            # one serial number per line
+            "serial_no": "\n".join(numbers),
         }
 
         # ERPNext v15: serial numbers typed in the row, no bundle needed first

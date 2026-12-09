@@ -259,6 +259,13 @@ def _set_service_request_status(doc, status):
         alert=True,
     )
 
+    # db.set_value does not run on_update, so tell RMS here. Submit only:
+    # the cancel path puts the request back to Open and must not answer RMS.
+    if status == SR_STATUS_ON_SUBMIT:
+        from byky_app.rms_callbacks import notify_service_status
+
+        notify_service_status(frappe.get_doc("Service Request", service_request))
+
 
 # ------------------------------------------------------------------
 def _post_issue(doc, rows, company):
