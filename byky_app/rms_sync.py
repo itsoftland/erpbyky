@@ -50,18 +50,25 @@ SYNC_MAP = {
         "fields": ["name", "branch_type", "branch_type_code"],
     },
 
-    "Branch": {
+        "Branch": {
         "path": "/branch",
         "fields": [
             "name",
             "branch",
-            "branch_type",
-            "state",
-            "warehouse",
+            "custom_branch_type",
+            "custom_state",
+            "custom_warehouse",
             "custom_branch_code",
-            "company",
-            "location",
+            "custom_company",
+            "custom_location",
         ],
+        "rename": {
+            "custom_branch_type": "branch_type",
+            "custom_state": "state",
+            "custom_warehouse": "warehouse",
+            "custom_company": "company",
+            "custom_location": "location",
+        },
     },
 
     "Event Location": {
