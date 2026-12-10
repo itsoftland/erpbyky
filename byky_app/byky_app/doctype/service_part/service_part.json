@@ -10,7 +10,7 @@
   "item_code",
   "uom",
   "quantity",
-  "warehouse",
+  "used_part",
   "remarks"
  ],
  "fields": [
@@ -36,23 +36,23 @@
    "label": "Quantity"
   },
   {
-   "fieldname": "warehouse",
-   "fieldtype": "Link",
-   "in_list_view": 1,
-   "label": "Warehouse",
-   "options": "Warehouse"
-  },
-  {
    "fieldname": "remarks",
    "fieldtype": "Small Text",
    "label": "Remarks"
+  },
+  {
+   "fieldname": "used_part",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Used Part",
+   "options": "Item"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-11-26 08:53:04.961302",
+ "modified": "2026-12-10 09:06:10.362127",
  "modified_by": "Administrator",
  "module": "Byky App",
  "name": "Service Part",

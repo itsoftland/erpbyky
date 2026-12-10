@@ -129,6 +129,8 @@ fixtures = [
                 "Subcontracting Receipt - Serial Number Pattern",
                 "Stock Reconciliation - Serial Number Pattern",
                 "Purchase Invoice - Serial Number Pattern",
+                "Service Entry - Serviced Items Storage Location Filter",
+                "Service Entry - Used Part Filter",
             ]]
         ]
     },

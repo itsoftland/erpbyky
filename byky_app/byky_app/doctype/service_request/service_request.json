@@ -12,6 +12,7 @@
   "item_group",
   "brand",
   "status",
+  "remarks",
   "complaint_type",
   "compliant_details"
  ],
@@ -65,13 +66,19 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
-   "options": "Open\nHold\nClosed"
+   "options": "Open\nHold\nServiced\nClosed"
+  },
+  {
+   "description": "Sent to RMS with Serviced / Closed: the work done, or why nothing was done.",
+   "fieldname": "remarks",
+   "fieldtype": "Small Text",
+   "label": "Remarks"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-26 08:42:38.524729",
+ "modified": "2026-12-10 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Byky App",
  "name": "Service Request",

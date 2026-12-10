@@ -42,7 +42,15 @@ REQUIRE_SHELF = True                         # every used part must say which sh
 SUBMIT_ALLOWED_STATUS = ("completed", "non-repairable")  # Service Status values that allow Submit (lower case)
 
 SERVICE_REQUEST_FIELD = "service_id"         # field on Service Entry linking to the Service Request (e.g. SR-023)
-SR_STATUS_ON_SUBMIT = "Closed"               # Service Request status after the Service Entry is submitted
+SERVICE_REMARKS_FIELD = "service_remarks"    # Service Entry field copied to the Service Request's Remarks
+
+# Service Request status after the Service Entry is submitted, by its Service Status (lower case).
+# RMS change request item 5: "Serviced" = the work was done, "Closed" = nothing was done.
+# Both answer RMS (byky_app.rms_callbacks.SERVICE_ACTIONS).
+SR_STATUS_ON_SUBMIT = {
+    "completed": "Serviced",
+    "non-repairable": "Closed",
+}
 SR_STATUS_ON_CANCEL = "Open"                 # status restored if the Service Entry is cancelled
 
 MAJOR_REPAIR = "Major Repair"                # Service Type that triggers the vehicle transfer
@@ -58,6 +66,14 @@ def check_submit_status(doc, method=None):
     if status not in SUBMIT_ALLOWED_STATUS:
         frappe.throw(
             _("A Service Entry can be submitted only when Service Status is Completed or Non-repairable.")
+        )
+
+    # RMS is told the result through the Service Request, so it must exist (RMS item 4).
+    if not _service_request_of(doc):
+        frappe.throw(
+            _("Service ID {0} is not an existing Service Request. Enter the Service Request "
+              "this work belongs to (for example RMS-SRV-ZP1-00001).").format(
+                doc.get(SERVICE_REQUEST_FIELD) or "")
         )
 
 
@@ -230,21 +246,29 @@ def reverse_vehicle_transfer(doc, method=None):
 
 # ------------------------------------------------------------------
 def close_service_request(doc, method=None):
-    """Service Entry on_submit: set the linked Service Request status to Closed."""
-    _set_service_request_status(doc, SR_STATUS_ON_SUBMIT)
+    """Service Entry on_submit: Completed -> Service Request Serviced, Non-repairable -> Closed,
+    with the Service Remarks copied to it; RMS is told (serviced / closed + remarks)."""
+    service_status = (doc.get("service_status") or "").strip().lower()
+    status = SR_STATUS_ON_SUBMIT.get(service_status, "Closed")
+    remarks = (doc.get(SERVICE_REMARKS_FIELD) or "").strip()
+    if not remarks and status == "Closed":
+        remarks = doc.get("service_status") or "Closed"      # at least say why nothing was done
+    _set_service_request_status(doc, status, remarks=remarks, notify_rms=True)
 
 
 def reopen_service_request(doc, method=None):
-    """Service Entry on_cancel: put the Service Request back to Open."""
+    """Service Entry on_cancel: put the Service Request back to Open (RMS is not told)."""
     _set_service_request_status(doc, SR_STATUS_ON_CANCEL)
 
 
-def _set_service_request_status(doc, status):
-    # try the Service ID link field first, then the Service Entry's own name (same id as the request)
+def _service_request_of(doc):
+    """The Service Request this Service Entry belongs to: its Service ID, else its own name."""
     candidates = [doc.get(SERVICE_REQUEST_FIELD), doc.name]
-    service_request = next(
-        (c for c in candidates if c and frappe.db.exists("Service Request", c)), None
-    )
+    return next((c for c in candidates if c and frappe.db.exists("Service Request", c)), None)
+
+
+def _set_service_request_status(doc, status, remarks=None, notify_rms=False):
+    service_request = _service_request_of(doc)
 
     if not service_request:
         frappe.log_error(
@@ -253,7 +277,10 @@ def _set_service_request_status(doc, status):
         )
         return
 
-    frappe.db.set_value("Service Request", service_request, "status", status)
+    values = {"status": status}
+    if remarks is not None and frappe.get_meta("Service Request").has_field("remarks"):
+        values["remarks"] = remarks
+    frappe.db.set_value("Service Request", service_request, values)
     frappe.msgprint(
         _("Service Request {0} set to {1}").format(service_request, status),
         alert=True,
@@ -261,7 +288,7 @@ def _set_service_request_status(doc, status):
 
     # db.set_value does not run on_update, so tell RMS here. Submit only:
     # the cancel path puts the request back to Open and must not answer RMS.
-    if status == SR_STATUS_ON_SUBMIT:
+    if notify_rms:
         from byky_app.rms_callbacks import notify_service_status
 
         notify_service_status(frappe.get_doc("Service Request", service_request))
