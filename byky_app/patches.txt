@@ -3,3 +3,4 @@
 
 [post_model_sync]
 byky_app.patches.create_vehicle_tear_down_sequence
+byky_app.patches.add_serial_no_rms_synced

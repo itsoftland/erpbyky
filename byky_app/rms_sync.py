@@ -195,11 +195,13 @@ SYNC_MAP = {
             "warranty_expiry_date",
             "warranty_period",
             "amc_expiry_date",
-            "custom_rfid_epc",
+            # the Serial No RFID field is custom_rfid_tag_epc (fixtures/custom_field.json);
+            # custom_rfid_epc does not exist, so rfid_epc always reached RMS empty
+            "custom_rfid_tag_epc",
             "custom_registration_no",
         ],
         "rename": {
-            "custom_rfid_epc": "rfid_epc",
+            "custom_rfid_tag_epc": "rfid_epc",
             "custom_registration_no": "registration_no",
         },
     },

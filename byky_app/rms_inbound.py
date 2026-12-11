@@ -677,10 +677,10 @@ def _resolve_branch(value):
 
 
 def _vehicle_from_rfid(rfid):
-    if not frappe.get_meta("Serial No").has_field("custom_rfid_epc"):
+    if not frappe.get_meta("Serial No").has_field("custom_rfid_tag_epc"):
         return None
 
-    return frappe.db.get_value("Serial No", {"custom_rfid_epc": str(rfid).strip()}, "name")
+    return frappe.db.get_value("Serial No", {"custom_rfid_tag_epc": str(rfid).strip()}, "name")
 
 
 def _vehicle_type_of(serial_no):
