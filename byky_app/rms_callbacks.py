@@ -25,6 +25,10 @@ WORKFLOW (Service Request)
   RMS creates it (named by service_id)                      rms_inbound.py
     '-- Serviced (work done) or Closed (nothing done)
                           -> callback "serviced" / "closed" <- this file
+                             data.remarks          what was done / why nothing was done
+                             data.target_warehouse where the vehicle was returned to
+                                                   (Service Entry "Target Warehouse";
+                                                   left out when no return was made)
 """
 
 import uuid
@@ -90,6 +94,10 @@ SERVICE_ACTIONS = {
     "Serviced": "serviced",
     "Closed": "closed",
 }
+
+# Key under "data" of the service callback that carries the warehouse the vehicle was
+# returned to (Service Entry field target_warehouse). Confirm this name with the RMS team.
+SERVICE_WAREHOUSE_KEY = "target_warehouse"
 
 # When the "approved" tick is not set on any vehicle row, send (and move) ALL rows.
 # False = an untouched table approves nothing.
@@ -493,18 +501,32 @@ def resend(name):
 # ------------------------------------------------------------------
 # Service Request  (change request item 5)
 # ------------------------------------------------------------------
-def _build_service_payload(doc, action):
+def _build_service_payload(doc, action, extra=None):
+    """Callback body for a Service Request.
+
+    extra: values that live on the Service Entry, not on the Service Request (sent by
+    service_entry_stock.close_service_request). target_warehouse is the warehouse the
+    vehicle was returned to; it is left out of the body when it is empty.
+    """
+    data = {
+        # serviced: what was done; closed: why nothing was done
+        "remarks": doc.get("remarks") or "",
+    }
+
+    warehouse = (extra or {}).get("target_warehouse")
+    if warehouse:
+        data[SERVICE_WAREHOUSE_KEY] = warehouse
+
     return {
         "doctype": "Service Request",
         "name": doc.get("service_id") or doc.name,      # RMS-SRV-ZP1-00001
         "action": action,
         "modified": doc.modified,
-        # serviced: what was done; closed: why nothing was done
-        "data": {"remarks": doc.get("remarks") or ""},
+        "data": data,
     }
 
 
-def on_service_status_change(doc, method=None):
+def on_service_status_change(doc, method=None, extra=None):
     if frappe.flags.get("rms_inbound"):
         return
 
@@ -515,22 +537,27 @@ def on_service_status_change(doc, method=None):
     if not action:
         return
 
-    queue_callback(_build_service_payload(doc, action), doc.doctype, doc.name)
+    queue_callback(_build_service_payload(doc, action, extra), doc.doctype, doc.name)
 
 
-def notify_service_status(doc):
+def notify_service_status(doc, extra=None):
     """
     Same as notify_transfer_status, for a Service Request whose status was set WITHOUT
     doc.save() (for example when a Service Entry is submitted and sets the Service Request
     with frappe.db.set_value). Call it right after that, with the reloaded Service Request:
 
         from byky_app.rms_callbacks import notify_service_status
-        notify_service_status(frappe.get_doc("Service Request", name))
+        notify_service_status(
+            frappe.get_doc("Service Request", name),
+            extra={"target_warehouse": "Dubai Marina - BYKY"},
+        )
+
+    extra is optional: without it the callback is exactly as before.
     """
     if frappe.flags.get("rms_inbound"):
         return
 
-    on_service_status_change(doc)
+    on_service_status_change(doc, extra=extra)
 
 
 # ------------------------------------------------------------------

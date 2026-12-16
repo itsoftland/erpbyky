@@ -131,6 +131,9 @@ fixtures = [
                 "Purchase Invoice - Serial Number Pattern",
                 "Service Entry - Serviced Items Storage Location Filter",
                 "Service Entry - Used Part Filter",
+                "Service Entry - Scrap Warehouse from Company",
+                "Vehicle Tear Down - Scrap Warehouse from Company",
+                "Stock Reconciliation - Sales Update & Storage Location",
             ]]
         ]
     },
@@ -169,7 +172,10 @@ doc_events = {
 
     "Service Entry": {
         "before_submit": "byky_app.service_entry_stock.check_submit_status",
-        "on_update": "byky_app.service_entry_stock.sync_vehicle_transfer",
+        "on_update": [
+            "byky_app.service_entry_stock.sync_vehicle_transfer",
+            "byky_app.service_entry_stock.sync_vehicle_return",
+        ],
         "on_submit": [
             "byky_app.service_entry_stock.process_service_stock",
             "byky_app.autocreate_tear_down_request.create_tear_down_request",
@@ -264,8 +270,13 @@ doc_events = {
         "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
     },
      
-     "Stock Reconciliation": {
-        "before_validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
+    "Stock Reconciliation": {
+    "before_validate": [
+        "byky_app.serial_patterns.assign_serial_pattern_numbers",
+        "byky_app.stock_reconciliation.apply_sales_update",
+    ],
+    "on_submit": "byky_app.stock_reconciliation.update_rack_stock",
+    "on_cancel": "byky_app.stock_reconciliation.update_rack_stock",
     },
 
 

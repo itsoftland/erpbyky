@@ -5,6 +5,7 @@ from frappe.utils import flt
 LOCATION_FIELDS = ["warehouse", "floor", "area", "shelf", "rack"]
 ITEM_STORAGE_TABLE = "custom_storage_location"      # child table on Item
 ITEM_QTY_FIELDS = ("quantity", "qty")               # quantity field of that child table
+PARENT_FIELD = "custom_parent_item"                 # Item field: the parent a part belongs to (Blue Wire -> Wire)
 
 
 def _qty_fieldname():
@@ -22,12 +23,25 @@ def _qty_fieldname():
     return None
 
 
+def _storage_rows(item, include_parent=False):
+    """The item's Storage Location rows. With include_parent, a part (Blue Wire) also gets the
+    rows of its parent (Wire): until it has been split it is still stored as the parent."""
+    doc = frappe.get_cached_doc("Item", item)
+    rows = list(doc.get(ITEM_STORAGE_TABLE) or [])
+
+    parent = doc.get(PARENT_FIELD)
+    if include_parent and parent and frappe.db.exists("Item", parent):
+        rows += list(frappe.get_cached_doc("Item", parent).get(ITEM_STORAGE_TABLE) or [])
+    return rows
+
+
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def item_location_query(doctype, txt, searchfield, start, page_len, filters):
     """Link search for Warehouse, Floor, Area, Shelf and Rack: only the values the
     item has in its Storage Location table. The levels before it must match what
-    is already chosen on the row (warehouse -> floor -> area -> shelf -> rack)."""
+    is already chosen on the row (warehouse -> floor -> area -> shelf -> rack).
+    filters.include_parent = 1 also offers the locations of the item's parent item."""
     filters = frappe._dict(filters or {})
     item = filters.get("item")
     field = filters.get("field")
@@ -36,7 +50,7 @@ def item_location_query(doctype, txt, searchfield, start, page_len, filters):
         return []
 
     earlier = LOCATION_FIELDS[:LOCATION_FIELDS.index(field)]
-    rows = frappe.get_cached_doc("Item", item).get(ITEM_STORAGE_TABLE) or []
+    rows = _storage_rows(item, include_parent=bool(filters.get("include_parent")))
 
     values = []
     for r in rows:
