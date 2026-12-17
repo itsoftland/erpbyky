@@ -248,7 +248,7 @@ doc_events = {
         "on_submit": "byky_app.user_activity_log.on_submit",
         "on_cancel": "byky_app.user_activity_log.on_cancel",
         "on_trash": "byky_app.user_activity_log.on_trash",
-        "before_rename": "byky_app.rms_guard.block_rename",
+        "before_rename": "byky_app.rms_guards.block_rename",
     },
     
     "Vehicle Transfer Request": {
@@ -270,14 +270,23 @@ doc_events = {
         "validate": "byky_app.serial_patterns.assign_serial_pattern_numbers",
     },
      
-    "Stock Reconciliation": {
+"Stock Reconciliation": {
     "before_validate": [
         "byky_app.serial_patterns.assign_serial_pattern_numbers",
         "byky_app.stock_reconciliation.apply_sales_update",
     ],
-    "on_submit": "byky_app.stock_reconciliation.update_rack_stock",
-    "on_cancel": "byky_app.stock_reconciliation.update_rack_stock",
-    },
+    "on_submit": [
+        "byky_app.stock_reconciliation.update_rack_stock",
+        "byky_app.stock_count.sync_status_from_reconciliation",
+    ],
+    "on_cancel": [
+        "byky_app.stock_reconciliation.update_rack_stock",
+        "byky_app.stock_count.sync_status_from_reconciliation",
+    ],
+},
+    "Stock Check": {
+    "validate": "byky_app.stock_count.validate_stock_count",
+},
 
 
 }
